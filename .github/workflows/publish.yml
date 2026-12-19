@@ -4,6 +4,9 @@ permissions:
   contents: read
 
 # A GitHub release publishes the package to PyPI through trusted publishing: no API token is stored anywhere.
+# Two packages come out of this repository: `zerda-vector-memory`, the library, and `vector-memory`, the old name,
+# which has no code and installs the library (compat/vector-memory). The old name is uploaded once: later releases
+# find its version already on PyPI and skip it.
 on:
   release:
     types: [published]
@@ -21,11 +24,29 @@ jobs:
           version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           test "$GITHUB_REF_NAME" = "v$version" || { echo "tag $GITHUB_REF_NAME, version $version"; exit 1; }
       - run: pip install -e ".[dev]" && pytest -q
-      - run: pip install build && python -m build
+      - name: __version__ is the version in pyproject.toml
+        run: |
+          python - <<'EOF'
+          import tomllib, vector_memory
+          version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          assert vector_memory.__version__ == version, (vector_memory.__version__, version)
+          EOF
+      - run: pip install build && python -m build && python -m build compat/vector-memory --outdir dist-old-name
+      - name: In a fresh environment, the old name installs the library just built (only numpy from PyPI)
+        run: |
+          python -m venv /tmp/old-name
+          /tmp/old-name/bin/pip install numpy
+          /tmp/old-name/bin/pip install --no-index --find-links dist --find-links dist-old-name "vector-memory==2.0.2"
+          cd /tmp
+          /tmp/old-name/bin/python -c 'import vector_memory as m; assert "site-packages" in m.__file__, m.__file__'
       - uses: actions/upload-artifact@v4
         with:
           name: dist
           path: dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-old-name
+          path: dist-old-name/
 
   publish:
     needs: build
@@ -39,3 +60,18 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-old-name:
+    needs: publish
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-old-name
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true

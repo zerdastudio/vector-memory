@@ -5,7 +5,7 @@
 ![license](https://img.shields.io/badge/license-MIT-green)
 
 Long-term memory for an LLM agent, in one SQLite file: the agent remembers what a user or a task taught it, and
-recalls it later. Built so the memory does not quietly rot: **a fact told twice reinforces the old memory
+recalls it later. Built so the memory stays reliable as it grows: **a fact told twice reinforces the old memory
 instead of adding a copy, and a fact told with more detail is merged into it; every vector is stamped with the
 model that made it, so a fallback model never gets compared with the main one; what is stored is never deleted
 (forgetting marks a memory, a merge keeps the old text in its history); and a calibration tool tells you
@@ -71,11 +71,18 @@ your real model.
 ## Quick start
 
 ```bash
-pip install vector-memory                    # SQLite and numpy
-pip install "vector-memory[openai,cohere]"   # with the embedding and rerank SDKs
+pip install zerda-vector-memory                    # SQLite and numpy
+pip install "zerda-vector-memory[openai,cohere]"   # with the embedding and rerank SDKs
 ```
 
-The import name is `vector_memory`. To run the tests and the demo, work from a clone:
+The import name is `vector_memory`. Up to 2.0.1 the PyPI package was called `vector-memory`; that name now
+installs this one. Coming from 2.0.1, remove the old package first: `pip uninstall vector-memory`, then
+`pip install zerda-vector-memory`. The 2.0.1 package and this one own the same files, so removing 2.0.1 after
+this one is installed deletes them, and `import vector_memory` fails; pip does exactly that in an in-place
+`pip install -U vector-memory`. If it happened to you, `pip install --force-reinstall --no-deps zerda-vector-memory`
+puts the files back. A fresh install is not affected.
+
+To run the tests and the demo, work from a clone:
 
 ```bash
 git clone https://github.com/zerdastudio/vector-memory
@@ -208,9 +215,6 @@ This library is one piece of a multi-agent system I built, rewritten to stand on
 published so far:
 
 - [llm-router](https://github.com/zerdastudio/llm-router): fallback chains, a spending cap per role reserved before each call, and a ledger of every attempt.
-
-Also by me, not part of the system: [ai-csv-batch](https://github.com/zerdastudio/ai-csv-batch), every row of a CSV
-through Claude, GPT or Gemini, with retries, resume and a cost log.
 
 More about the system on my [GitHub profile](https://github.com/zerdastudio).
 

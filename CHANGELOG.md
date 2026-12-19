@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.2 (2026-12-19)
+
+- The PyPI package is now `zerda-vector-memory`, next to `zerda-llm-router`. The import name stays
+  `vector_memory` and the code is the same as 2.0.1. `vector-memory` on PyPI stays as a last release that installs
+  this package. Coming from 2.0.1: `pip uninstall vector-memory`, then `pip install zerda-vector-memory`. If
+  `import vector_memory` fails after an in-place upgrade:
+  `pip install --force-reinstall --no-deps zerda-vector-memory`.
+
 ## 2.0.1 (2026-11-14)
 
 - When an embedding endpoint leaves some of a batch's order indexes empty (seen on Gemini's OpenAI-compatible

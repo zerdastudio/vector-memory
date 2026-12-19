@@ -1,0 +1,33 @@
+# The old PyPI name. Up to 2.0.1 this library was published as `vector-memory`; it is now `zerda-vector-memory`.
+# This package has no code: it is one last release under the old name, and installing it installs the new one.
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vector-memory"
+version = "2.0.2"
+description = "Renamed to zerda-vector-memory. This last release has no code of its own and installs the new package."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Daniel Accatino" }]
+requires-python = ">=3.11"
+dependencies = ["zerda-vector-memory>=2.0.2"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Development Status :: 7 - Inactive",
+]
+
+[project.urls]
+Homepage = "https://github.com/zerdastudio"
+Repository = "https://github.com/zerdastudio/vector-memory"
+"New package" = "https://pypi.org/project/zerda-vector-memory/"
+
+[project.optional-dependencies]
+openai = ["zerda-vector-memory[openai]>=2.0.2"]
+cohere = ["zerda-vector-memory[cohere]>=2.0.2"]
+
+[tool.setuptools]
+packages = []
+py-modules = []

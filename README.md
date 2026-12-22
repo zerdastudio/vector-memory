@@ -17,7 +17,7 @@ optional SDKs.
 
 **Where it comes from.** This is the memory layer of a multi-agent system I built, where it ran against live
 embedding and rerank providers, rewritten here as a standalone library with its own test suite. Earlier
-versions lived inside that system and were never published; this standalone rewrite starts at 2.0.
+versions lived inside that system and were never released as a package; this standalone rewrite starts at 2.0.
 
 ## When to use it
 

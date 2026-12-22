@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.3 (2026-12-22)
+
+- README only: "Where it comes from" now says that the versions that lived inside the original system were never
+  released as a package (it said "never published"). The code is the same as 2.0.2; this release brings the
+  corrected README to the PyPI page.
+
 ## 2.0.2 (2026-12-19)
 
 - The PyPI package is now `zerda-vector-memory`, next to `zerda-llm-router`. The import name stays

@@ -157,6 +157,7 @@ def test_close_waits_for_a_merge_in_flight_and_refuses_what_waits(tmp_path):
         return "merged"
 
     async def go():
+        before = set(threading.enumerate())              # another test may have left its thread
         s = store(tmp_path, merger=slow_merger)
         await s.remember("base")
         merging = asyncio.create_task(s.remember("similar"))
@@ -170,7 +171,7 @@ def test_close_waits_for_a_merge_in_flight_and_refuses_what_waits(tmp_path):
         await closing
         with pytest.raises(StoreClosed):
             await waiting
-        assert not [t for t in threading.enumerate() if t.name.startswith("vector-memory")]
+        assert not [t for t in threading.enumerate() if t.name.startswith("vector-memory") and t not in before]
         async with MemoryStore(s.path, Fixed(TABLE)) as again:   # what was written is there
             assert (await again.get(1))["text"] == "merged"
     run(go())

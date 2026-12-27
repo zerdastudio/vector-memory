@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS history (
 );
 """
 
+# Every call asks this, and the index answers it without reading a memory.
+_SIZES = "SELECT model_id, dims, COUNT(*) FROM memories WHERE status = 'active' GROUP BY model_id, dims"
+_SIZES_INDEX = "CREATE INDEX IF NOT EXISTS memories_sizes ON memories (status, model_id, dims)"
+
 Merger = Callable[[str, str], Awaitable[str]]
 
 
@@ -49,8 +53,8 @@ class StoreClosed(RuntimeError):
 
 
 def _fraction(name: str, value) -> float:
-    if not (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-            and 0 <= value <= 1):
+    # NaN and the infinities fail the comparison too, and an integer of any length can be compared
+    if not (isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1):
         raise ValueError(f"{name} must be a number from 0 to 1, not {value!r}")
     return float(value)
 
@@ -80,11 +84,16 @@ class Hit:
 
 
 def _unit(vector) -> np.ndarray:
-    v = np.asarray(vector, dtype=np.float32)
+    v = np.asarray(vector, dtype=np.float64)   # in float32 the squares of very small numbers lose their digits
     norm = float(np.linalg.norm(v))
     if not np.isfinite(norm) or norm == 0:
         raise ValueError("cannot store a zero or non-finite vector")
-    return v / norm
+    return (v / norm).astype(np.float32)
+
+
+def _distances(matrix: np.ndarray, vector: np.ndarray) -> np.ndarray:
+    """Cosine distances between unit vectors. `calibrate` measures with this too."""
+    return np.clip(1.0 - matrix @ vector, 0.0, 2.0)   # rounding can dip just below zero
 
 
 class MemoryStore:
@@ -103,6 +112,10 @@ class MemoryStore:
     Nothing is ever deleted: `forget` marks a memory, and every text that a merge replaced stays in `history`.
     All database work runs on one thread, so reads and writes never interleave.
 
+    A store is open or closed, never in between. What a call has already started in the database is finished before
+    the connection closes, even if that call was cancelled. One event loop at a time: when an `asyncio.run` has
+    ended, the same store works in the next one.
+
     A vector space is a stamp and a size: the store only compares vectors that share both, and it refuses a
     vector whose size differs from the one its stamp already has here (the chain then tries the next embedder).
     """
@@ -119,57 +132,148 @@ class MemoryStore:
         self.merger = merger
         self.reinforce = _fraction("reinforce", reinforce)
         self._clock = clock
-        self._pool: concurrent.futures.ThreadPoolExecutor | None = None
+        # The connection and its thread: both set (open) or both None (closed).
         self._conn: sqlite3.Connection | None = None
-        self._dims: dict[str, int] = {}   # the vector size of each stamp in this file
-        self._write_lock = asyncio.Lock()
-        self._open_lock = asyncio.Lock()
+        self._pool: concurrent.futures.ThreadPoolExecutor | None = None
+        # The last job of a connection that is going away, and its thread: the next connection waits for it.
+        self._ending: tuple[concurrent.futures.Future, concurrent.futures.ThreadPoolExecutor] | None = None
+        # A running reembed: the stamp it writes and the sizes that stamp has meanwhile, the new one first (None: the
+        # new one is not known yet).
+        self._moving: tuple[str, tuple[int, ...] | None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._write_lock = asyncio.Lock()   # held by every write, and by opening and closing
 
     # ---- plumbing -------------------------------------------------------------------------------------------
 
-    async def _run(self, fn, *args):
-        if self._pool is None:  # one thread for every database call: no two ever interleave
-            self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="vector-memory")
-        return await asyncio.get_running_loop().run_in_executor(self._pool, fn, *args)
+    def _enter_loop(self) -> None:
+        """An asyncio lock belongs to the loop that first waited on it, so a new loop gets a new lock."""
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            self._loop, self._write_lock = loop, asyncio.Lock()
 
     async def _db(self, fn, *args):
-        if self._conn is None:
+        """Run `fn(conn, *args)` on the database thread. The job carries its connection, so a `close` queued after
+        it cannot take it away. A job that fails is rolled back, or the next one would commit its half."""
+        conn, pool = self._conn, self._pool
+        if conn is None:
             raise StoreClosed("the store is closed")
-        return await self._run(fn, *args)
+
+        def job():
+            try:
+                return fn(conn, *args)
+            except BaseException:
+                conn.rollback()
+                raise
+        return await asyncio.get_running_loop().run_in_executor(pool, job)
+
+    def _still_open(self, conn: sqlite3.Connection) -> None:
+        """For a call that has waited (for an embedder, a reranker or the write lock): if the store was closed
+        meanwhile, the call ends here, even when another one has opened the store again."""
+        if self._conn is not conn:
+            raise StoreClosed("the store was closed while this call was waiting")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path)
-        conn.executescript(_SCHEMA)
-        conn.commit()
+        try:
+            conn.executescript(_SCHEMA)
+            conn.commit()
+            try:
+                conn.execute("PRAGMA busy_timeout = 0")      # not worth waiting for
+                conn.execute(_SIZES_INDEX)
+            except sqlite3.OperationalError as e:   # a file that cannot be written, or not now: slower, not wrong
+                log.debug("no index on the vector sizes: %s", e)
+            finally:
+                conn.execute("PRAGMA busy_timeout = 5000")   # what sqlite3.connect sets
+            self._load_dims(conn, warn=True)
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
-    def _load_dims(self) -> dict[str, int]:
+    def _load_dims(self, conn, warn: bool = False) -> dict[str, int]:
+        """The vector size of each stamp in this file: the most common one, if a stamp has two."""
         sizes: dict[str, list[tuple[int, int]]] = {}
-        for model_id, dims, count in self._conn.execute(
-                "SELECT model_id, dims, COUNT(*) FROM memories WHERE status = 'active' GROUP BY model_id, dims"):
+        for model_id, dims, count in conn.execute(_SIZES):
             sizes.setdefault(model_id, []).append((count, dims))
         for model_id, found in sizes.items():
-            if len(found) > 1:
+            if warn and len(found) > 1:
                 log.warning("%s has vectors of %s sizes in this file: only the most common is used; run reembed",
                             model_id, sorted(d for _, d in found))
         return {model_id: max(found)[1] for model_id, found in sizes.items()}
 
+    async def _known_dims(self, reading: bool = False) -> dict[str, int | tuple[int, ...]]:
+        """Read from the file every time: a copy kept here could go stale after an error or a cancellation.
+
+        While a reembed changes the size of a stamp, a new memory has to have the new one, and a query may have
+        any: it finds the memories already moved, or the ones still to move. Until the new size is known, a query of
+        any size goes through."""
+        known = await self._db(self._load_dims)
+        if self._moving is not None:
+            stamp, sizes = self._moving
+            if sizes is not None:
+                known[stamp] = sizes if reading and len(sizes) > 1 else sizes[0]
+            elif reading:
+                known.pop(stamp, None)
+        return known
+
     async def open(self) -> "MemoryStore":
-        async with self._open_lock:   # two calls at once open one connection, not two
-            if self._conn is None:
-                self._conn = await self._run(self._connect)
-                self._dims = await self._db(self._load_dims)
+        self._enter_loop()
+        if self._conn is None:
+            async with self._write_lock:   # two calls at once open one connection, not two
+                if self._conn is None:
+                    await self._start()
         return self
 
+    @staticmethod
+    async def _finished(job: concurrent.futures.Future) -> None:
+        """Wait for a job of the database thread. A cancellation stops the waiting and not the job, whose error then
+        has nobody to go to: it is read here, or asyncio would log it."""
+        waiter = asyncio.wrap_future(job)
+        waiter.add_done_callback(lambda w: w.cancelled() or w.exception())
+        await asyncio.wait([waiter])
+
+    async def _ended(self) -> concurrent.futures.Future:
+        """Wait for the connection that is going away and for its thread. Returns its last job."""
+        last, pool = self._ending
+        await self._finished(last)
+        self._ending = None
+        pool.shutdown(wait=True)   # its queue is empty by now: this does not block
+        return last
+
+    async def _start(self) -> None:
+        """Connect on a new thread. If it fails or is cancelled, the store stays closed."""
+        if self._ending is not None:   # a cancelled open or close may still be finishing: one thread at a time
+            await self._ended()
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="vector-memory")
+
+        def discard() -> None:         # queued after `_connect`, on the same thread
+            if opening.exception() is None:
+                opening.result().close()
+
+        opening = pool.submit(self._connect)
+        try:
+            await self._finished(opening)
+            conn = opening.result()
+        except BaseException:
+            self._ending = (pool.submit(discard), pool)
+            pool.shutdown(wait=False)
+            raise
+        self._conn, self._pool = conn, pool
+
     async def close(self) -> None:
-        """Waits for the writes in flight, then closes. A call still waiting for the store gets StoreClosed."""
+        """Waits for the writes in flight, then closes. A call still waiting for the store gets StoreClosed.
+
+        Cancelled while it waits for a write, it leaves the store open. Cancelled later, the store is closed, and
+        the connection finishes closing on its thread."""
+        self._enter_loop()
         async with self._write_lock:
-            conn, self._conn = self._conn, None
-            if conn is not None:
-                await self._run(conn.close)
-            if self._pool is not None:
-                pool, self._pool = self._pool, None
-                pool.shutdown(wait=True)   # its queue is empty by now: this does not block
+            if self._conn is not None:
+                conn, pool = self._conn, self._pool
+                self._conn = self._pool = None
+                self._ending = (pool.submit(conn.close), pool)   # after everything already queued
+                pool.shutdown(wait=False)
+            if self._ending is not None:
+                (await self._ended()).result()
 
     async def __aenter__(self):
         return await self.open()
@@ -177,8 +281,8 @@ class MemoryStore:
     async def __aexit__(self, *exc):
         await self.close()
 
-    def _space(self, model_id: str, dims: int) -> tuple[list[tuple], np.ndarray | None]:
-        rows = self._conn.execute(
+    def _space(self, conn, model_id: str, dims: int) -> tuple[list[tuple], np.ndarray | None]:
+        rows = conn.execute(
             "SELECT id, text, confidence, vector FROM memories WHERE model_id = ? AND dims = ? AND status = 'active'",
             (model_id, dims)).fetchall()
         if not rows:
@@ -186,27 +290,37 @@ class MemoryStore:
         matrix = np.vstack([np.frombuffer(r[3], dtype=np.float32) for r in rows])
         return rows, matrix
 
-    def _spaces(self) -> dict[str, int]:
-        """Active memories per space. A space is named by its stamp, plus its size when one stamp has two."""
-        rows = self._conn.execute(
-            "SELECT model_id, dims, COUNT(*) FROM memories WHERE status = 'active' GROUP BY model_id, dims").fetchall()
-        stamps = [m for m, _, _ in rows]
-        return {(m if stamps.count(m) == 1 else f"{m} ({d} numbers)"): c for m, d, c in rows}
+    def _spaces(self, conn, here: tuple[str, int] | None = None) -> list[tuple[str, str, int, int]]:
+        """Name, stamp, size and active memories of each space. The name is the stamp, plus the size when one stamp
+        has two (`here`, a stamp and a size, counts as one even without memories). No two spaces have the same name:
+        if that one is already the stamp of another space, it gets an apostrophe."""
+        rows = conn.execute(_SIZES).fetchall()
+        spaces = {(m, d) for m, d, _ in rows} | ({here} if here else set())
+        stamps = [m for m, _ in spaces]
+        named = []
+        for m, d, c in rows:
+            name = m
+            if stamps.count(m) > 1:
+                name = f"{m} ({d} numbers)"
+                while name in stamps:
+                    name += "'"
+            named.append((name, m, d, c))
+        return named
 
-    def _other_spaces(self, model_id: str, dims: int) -> dict[str, int]:
-        rows = self._conn.execute(
-            "SELECT model_id, dims, COUNT(*) FROM memories WHERE status = 'active' AND NOT (model_id = ? AND dims = ?)"
-            " GROUP BY model_id, dims", (model_id, dims)).fetchall()
-        return {(m if m != model_id else f"{m} ({d} numbers)"): c for m, d, c in rows}
-
-    def _claim(self, model_id: str, dims: int) -> None:
-        """Bind a stamp to a size, or refuse a second size for it (two vectors raced past the chain's check)."""
-        known = self._dims.setdefault(model_id, dims)
-        if known != dims:
-            raise EmbeddingError(f"vectors of {dims} numbers under the stamp {model_id}, whose vectors here have "
-                                 f"{known}")
+    def _other_spaces(self, conn, model_id: str, dims: int) -> dict[str, int]:
+        here = (model_id, dims)
+        return {name: c for name, m, d, c in self._spaces(conn, here) if (m, d) != here}
 
     # ---- writing --------------------------------------------------------------------------------------------
+
+    async def _embed_to_write(self, text: str, known: dict) -> tuple[np.ndarray, str]:
+        """The vector and its stamp. The size is checked here too: a chain of the user's own may not look at `known`."""
+        vectors, model_id, _ = await self.chain.embed_from([text], DOCUMENT, known)
+        vector = _unit(vectors[0])
+        if known.get(model_id, len(vector)) != len(vector):
+            raise EmbeddingError(f"vectors of {len(vector)} numbers under the stamp {model_id}, whose vectors here "
+                                 f"have {known[model_id]}")
+        return vector, model_id
 
     async def remember(self, text: str, *, confidence: float = 0.5) -> Decision:
         confidence = _fraction("confidence", confidence)
@@ -214,10 +328,14 @@ class MemoryStore:
         if not text:
             raise ValueError("an empty text is not a memory")
         await self.open()
-        vectors, model_id, _ = await self.chain.embed_from([text], DOCUMENT, self._dims)
+        conn = self._conn
+        vectors, model_id, _ = await self.chain.embed_from([text], DOCUMENT, await self._known_dims())
         vector = _unit(vectors[0])
         async with self._write_lock:   # decide and write as one step: two copies of a fact cannot both be added
-            self._claim(model_id, len(vector))
+            self._still_open(conn)
+            known = await self._known_dims()   # again: another write may have come first
+            if known.get(model_id, len(vector)) != len(vector):   # and given the stamp another size: ask again
+                vector, model_id = await self._embed_to_write(text, known)
             nearest = await self._db(self._nearest, vector, model_id)
             others = await self._db(self._other_spaces, model_id, len(vector))
             if others:
@@ -237,58 +355,65 @@ class MemoryStore:
             if not isinstance(merged, str) or not merged.strip():
                 raise ValueError(f"the merger must return a non-empty text, not {merged!r:.80}")
             merged = merged.strip()
-            merged_vectors, merged_model, _ = await self.chain.embed_from([merged], DOCUMENT, self._dims)
-            merged_vector = _unit(merged_vectors[0])
-            self._claim(merged_model, len(merged_vector))
+            merged_vector, merged_model = await self._embed_to_write(merged, known)
             await self._db(self._replace, neighbor_id, merged, merged_model, merged_vector,
                            f"merged with: {text}")
             return Decision(MERGE, neighbor_id, merged, merged_model, distance, neighbor_id)
 
-    def _nearest(self, vector: np.ndarray, model_id: str):
-        rows, matrix = self._space(model_id, vector.shape[0])
+    def _nearest(self, conn, vector: np.ndarray, model_id: str):
+        rows, matrix = self._space(conn, model_id, vector.shape[0])
         if matrix is None:
             return None
-        distances = np.clip(1.0 - matrix @ vector, 0.0, 2.0)   # rounding can dip just below zero
+        distances = _distances(matrix, vector)
         i = int(np.argmin(distances))
         return rows[i][0], rows[i][1], float(distances[i])
 
-    def _insert(self, text, model_id, vector, confidence) -> int:
+    def _insert(self, conn, text, model_id, vector, confidence) -> int:
         now = self._clock()
-        cur = self._conn.execute(
+        cur = conn.execute(
             "INSERT INTO memories (text, model_id, dims, vector, confidence, created, updated) VALUES (?,?,?,?,?,?,?)",
             (text, model_id, int(vector.shape[0]), vector.astype(np.float32).tobytes(), float(confidence), now, now))
-        self._conn.commit()
+        conn.commit()
         return int(cur.lastrowid)
 
-    def _reinforce(self, memory_id: int) -> None:
-        self._conn.execute("UPDATE memories SET confidence = MIN(1.0, confidence + ?), updated = ? WHERE id = ?",
+    def _reinforce(self, conn, memory_id: int) -> None:
+        conn.execute("UPDATE memories SET confidence = MIN(1.0, confidence + ?), updated = ? WHERE id = ?",
                            (self.reinforce, self._clock(), memory_id))
-        self._conn.commit()
+        conn.commit()
 
-    def _replace(self, memory_id, text, model_id, vector, reason) -> None:
+    def _replace(self, conn, memory_id, text, model_id, vector, reason) -> None:
         now = self._clock()
-        old = self._conn.execute("SELECT text FROM memories WHERE id = ?", (memory_id,)).fetchone()[0]
-        self._conn.execute("INSERT INTO history (memory_id, text, reason, ts) VALUES (?,?,?,?)",
+        old = conn.execute("SELECT text FROM memories WHERE id = ?", (memory_id,)).fetchone()[0]
+        conn.execute("INSERT INTO history (memory_id, text, reason, ts) VALUES (?,?,?,?)",
                            (memory_id, old, reason, now))
-        self._conn.execute(
+        conn.execute(
             "UPDATE memories SET text = ?, model_id = ?, dims = ?, vector = ?, updated = ? WHERE id = ?",
             (text, model_id, int(vector.shape[0]), vector.astype(np.float32).tobytes(), now, memory_id))
-        self._conn.commit()
+        conn.commit()
 
     async def forget(self, memory_id: int, reason: str = "forgotten") -> None:
         await self.open()
+        conn = self._conn
         async with self._write_lock:
+            self._still_open(conn)
             await self._db(self._forget, memory_id, reason)
 
-    def _forget(self, memory_id: int, reason: str) -> None:
-        row = self._conn.execute("SELECT text FROM memories WHERE id = ?", (memory_id,)).fetchone()
+    def _forget(self, conn, memory_id: int, reason: str) -> None:
+        row = self._row(conn, "text", memory_id)
         if row is None:
             raise KeyError(memory_id)
-        self._conn.execute("INSERT INTO history (memory_id, text, reason, ts) VALUES (?,?,?,?)",
+        conn.execute("INSERT INTO history (memory_id, text, reason, ts) VALUES (?,?,?,?)",
                            (memory_id, row[0], reason, self._clock()))
-        self._conn.execute("UPDATE memories SET status = 'forgotten', updated = ? WHERE id = ?",
+        conn.execute("UPDATE memories SET status = 'forgotten', updated = ? WHERE id = ?",
                            (self._clock(), memory_id))
-        self._conn.commit()
+        conn.commit()
+
+    @staticmethod
+    def _row(conn, columns: str, memory_id: int) -> tuple | None:
+        try:
+            return conn.execute(f"SELECT {columns} FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        except OverflowError:   # beyond 64 bits: no memory can have this id
+            return None
 
     async def reembed(self, embedder: Embedder, batch: int = 64) -> int:
         """Re-embed every active memory with `embedder`, so they all share its space. Returns how many changed.
@@ -300,77 +425,100 @@ class MemoryStore:
         if not isinstance(batch, int) or isinstance(batch, bool) or batch < 1:
             raise ValueError(f"batch must be an integer >= 1, not {batch!r}")
         await self.open()
+        conn = self._conn
         chain = EmbedderChain([embedder])
         stamp = embedder.model_id
         changed = 0
         size: int | None = None
 
+        def learn(vectors):
+            nonlocal size
+            size = len(vectors[0])
+            self._moving = (stamp, (size, *sorted(before - {size})))
+
         async def move(rows):
-            nonlocal changed, size
+            nonlocal changed
             for start in range(0, len(rows), batch):
                 part = rows[start:start + batch]
                 known = {stamp: size} if size is not None else None
                 vectors, model_id, _ = await chain.embed_from([r[1] for r in part], DOCUMENT, known)
+                learn(vectors)
                 for row, v in zip(part, vectors):
                     vector = _unit(v)
-                    size = vector.shape[0]
                     await self._db(self._set_vector, row[0], model_id, vector)
                     changed += 1
 
         async with self._write_lock:
-            rows = await self._db(lambda: self._conn.execute(
-                "SELECT id, text, model_id, dims FROM memories WHERE status = 'active' ORDER BY id").fetchall())
-            others = [r for r in rows if r[2] != stamp]
-            own = [r for r in rows if r[2] == stamp]
-            await move(others)
-            if own and size is None:      # nothing else to move: ask the embedder what size it gives now
-                vectors, _, _ = await chain.embed_from([own[0][1]], DOCUMENT)
-                size = len(vectors[0])
-            await move([r for r in own if r[3] != size])
-            self._dims = await self._db(self._load_dims)
+            self._still_open(conn)
+            self._moving = (stamp, None)
+            try:
+                rows = await self._db(lambda conn: conn.execute(
+                    "SELECT id, text, model_id, dims FROM memories WHERE status = 'active' ORDER BY id").fetchall())
+                others = [r for r in rows if r[2] != stamp]
+                own = [r for r in rows if r[2] == stamp]
+                before = {r[3] for r in own}      # the sizes the stamp had
+                await move(others)
+                if own and size is None:      # nothing else to move: ask the embedder what size it gives now
+                    vectors, _, _ = await chain.embed_from([own[0][1]], DOCUMENT)
+                    learn(vectors)
+                await move([r for r in own if r[3] != size])
+            finally:
+                self._moving = None
         return changed
 
-    def _set_vector(self, memory_id, model_id, vector) -> None:
-        self._conn.execute("UPDATE memories SET model_id = ?, dims = ?, vector = ? WHERE id = ?",
+    def _set_vector(self, conn, memory_id, model_id, vector) -> None:
+        conn.execute("UPDATE memories SET model_id = ?, dims = ?, vector = ? WHERE id = ?",
                            (model_id, int(vector.shape[0]), vector.astype(np.float32).tobytes(), memory_id))
-        self._conn.commit()
+        conn.commit()
 
     # ---- reading --------------------------------------------------------------------------------------------
 
     async def recall(self, query: str, k: int = 5, *, min_confidence: float = 0.0,
                      reranker: Reranker | None = None, candidates: int | None = None) -> list[Hit]:
-        """The `k` memories closest to `query`. With a reranker, the closest `candidates` (default 3k) are
-        reordered by its scores, and the best `k` of those come back."""
+        """The `k` memories closest to `query`. With a reranker, the closest `candidates` (default 3k, and never
+        fewer than `k`) are reordered by its scores, and the best `k` of those come back. `False` means no reranker,
+        like `None`.
+
+        What changed while the reranker was working: a memory forgotten meanwhile is left out, and one rewritten by
+        a merge comes back with its new text (its score is the one given to the old text), unless the merge moved
+        it to another space: then it is left out too."""
+        if reranker is False:   # what `flag and Reranker()` gives
+            reranker = None
         if k < 1:
             raise ValueError("k must be at least 1")
         await self.open()
-        vectors, model_id, _ = await self.chain.embed_from([query], QUERY, self._dims)
+        conn = self._conn
+        vectors, model_id, _ = await self.chain.embed_from([query], QUERY, await self._known_dims(reading=True))
+        self._still_open(conn)
         vector = _unit(vectors[0])
-        pool_size = max(candidates or 3 * k, k) if reranker else k
-        hits = await self._db(self._search, vector, model_id, pool_size, min_confidence)
-        others = await self._db(self._other_spaces, model_id, len(vector))
+        pool_size = max(candidates or 3 * k, k) if reranker is not None else k
+        hits, others = await self._db(self._search, vector, model_id, pool_size, min_confidence, reranker is None)
         if others:
             log.warning("recall searched only memories made by %s; %s are in other spaces", model_id, others)
-        if reranker and hits:
+        if reranker is not None and hits:
             scores = await reranker.rerank(query, [h.text for h in hits])
+            self._still_open(conn)
             if len(scores) != len(hits):
                 raise ValueError(f"the reranker returned {len(scores)} scores for {len(hits)} documents")
-            scores = [float(s) for s in scores]
+            try:
+                scores = [float(s) for s in scores]
+            except OverflowError:   # an integer too long for a float
+                scores = [math.inf]
             if not all(math.isfinite(s) for s in scores):
                 raise ValueError("the reranker returned scores that are not finite numbers")
             for h, s in zip(hits, scores):
                 h.score = s
             hits.sort(key=lambda h: h.score, reverse=True)
-        hits = hits[:k]
-        if hits:
-            await self._db(self._count_hits, [h.id for h in hits])
+            hits = await self._db(self._still_there, hits, vector, k)
         return hits
 
-    def _search(self, vector, model_id, n, min_confidence) -> list[Hit]:
-        rows, matrix = self._space(model_id, vector.shape[0])
+    def _search(self, conn, vector, model_id, n, min_confidence, count) -> tuple[list[Hit], dict[str, int]]:
+        """The closest `n` memories (their use counted, if they are the answer), and what is in other spaces."""
+        others = self._other_spaces(conn, model_id, vector.shape[0])
+        rows, matrix = self._space(conn, model_id, vector.shape[0])
         if matrix is None:
-            return []
-        distances = np.clip(1.0 - matrix @ vector, 0.0, 2.0)
+            return [], others
+        distances = _distances(matrix, vector)
         order = np.argsort(distances, kind="stable")
         hits = []
         for i in order:
@@ -379,37 +527,59 @@ class MemoryStore:
                 hits.append(Hit(mid, text, float(distances[i]), confidence, model_id))
             if len(hits) == n:
                 break
-        return hits
+        if count:
+            self._count_hits(conn, hits)
+        return hits, others
 
-    def _count_hits(self, ids: list[int]) -> None:
-        self._conn.executemany("UPDATE memories SET hits = hits + 1 WHERE id = ?", [(i,) for i in ids])
-        self._conn.commit()
+    def _still_there(self, conn, hits: list[Hit], vector: np.ndarray, k: int) -> list[Hit]:
+        """The first `k` hits that are still active, with the text they have now, and their use counted."""
+        kept = []
+        for h in hits:
+            row = self._row(conn, "text, confidence, status, model_id, dims, vector", h.id)
+            if row is None or row[2] != "active":
+                continue
+            if row[0] != h.text:
+                if row[3:5] != (h.model_id, vector.shape[0]):
+                    continue           # rewritten into another space: this query cannot be compared with it
+                h.text, h.confidence = row[:2]
+                h.distance = float(_distances(np.frombuffer(row[5], dtype=np.float32)[None, :], vector)[0])
+            kept.append(h)
+            if len(kept) == k:
+                break
+        self._count_hits(conn, kept)
+        return kept
+
+    def _count_hits(self, conn, hits: list[Hit]) -> None:
+        if hits:
+            conn.executemany("UPDATE memories SET hits = hits + 1 WHERE id = ?", [(h.id,) for h in hits])
+            conn.commit()
 
     async def get(self, memory_id: int) -> dict:
         await self.open()
-
-        def read():
-            row = self._conn.execute(
-                "SELECT id, text, model_id, confidence, hits, status FROM memories WHERE id = ?",
-                (memory_id,)).fetchone()
-            if row is None:
-                raise KeyError(memory_id)
-            return dict(zip(("id", "text", "model_id", "confidence", "hits", "status"), row))
-        return await self._db(read)
+        columns = ("id", "text", "model_id", "confidence", "hits", "status")
+        row = await self._db(self._row, ", ".join(columns), memory_id)
+        if row is None:
+            raise KeyError(memory_id)
+        return dict(zip(columns, row))
 
     async def history(self, memory_id: int) -> list[dict]:
         await self.open()
-        rows = await self._db(lambda: self._conn.execute(
-            "SELECT text, reason, ts FROM history WHERE memory_id = ? ORDER BY id", (memory_id,)).fetchall())
-        return [{"text": t, "reason": r, "ts": ts} for t, r, ts in rows]
+
+        def read(conn):
+            try:
+                return conn.execute("SELECT text, reason, ts FROM history WHERE memory_id = ? ORDER BY id",
+                                    (memory_id,)).fetchall()
+            except OverflowError:   # beyond 64 bits: no memory can have this id
+                return []
+        return [{"text": t, "reason": r, "ts": ts} for t, r, ts in await self._db(read)]
 
     async def stats(self) -> dict:
         """How many memories, and in which vector spaces: more than one active space means a fallback embedder
         answered at some point, and those memories cannot see each other until `reembed`."""
         await self.open()
 
-        def read():
-            by_model = self._spaces()
-            forgotten = self._conn.execute("SELECT COUNT(*) FROM memories WHERE status != 'active'").fetchone()[0]
+        def read(conn):
+            by_model = {name: c for name, _, _, c in self._spaces(conn)}
+            forgotten = conn.execute("SELECT COUNT(*) FROM memories WHERE status != 'active'").fetchone()[0]
             return {"active": sum(by_model.values()), "forgotten": forgotten, "by_model": by_model}
         return await self._db(read)

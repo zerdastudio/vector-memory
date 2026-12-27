@@ -8,8 +8,10 @@ nothing goes red. So this measures, on pairs you choose:
 - paraphrases: the same fact in other words                -> should be MERGE (or UPDATE)
 - unrelated: different facts                               -> should be ADD
 
-The merge threshold has to fall between the farthest paraphrase and the closest unrelated pair. If paraphrases
-and unrelated pairs overlap, no threshold can work with this model, and the report says so.
+The merge threshold has to fall between the farthest paraphrase, or a duplicate that is farther still, and the
+closest unrelated pair. If paraphrases and unrelated pairs overlap, no threshold can work with this model, and the
+report says so. An update threshold you
+give can only be checked against duplicates: without any, the report says that too, as a problem.
 
     python -m vector_memory.calibrate examples/pairs.toml --model text-embedding-3-small
 
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import sys
 import tomllib
@@ -28,6 +31,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .embedders import DOCUMENT, Embedder, EmbedderChain, EmbeddingError
+from .store import _distances, _unit
 
 Pair = tuple[str, str]
 
@@ -68,18 +72,39 @@ class Calibration:
         para, unrel = self.worst("paraphrases", max), self.worst("unrelated", min)
         if para is not None and unrel is not None:
             lines.append(f"farthest paraphrase {para:.3f}, closest unrelated {unrel:.3f}, gap {unrel - para:+.3f}")
+        update_range, merge_range = _ranges(self.distances)
         if self.suggested_update is not None:
-            lines.append(f"suggested update_distance: {self.suggested_update:.3f}")
+            lines.append(f"suggested update_distance: {_digits(self.suggested_update, *update_range)}")
+        elif self.distances.get("duplicates"):
+            lines.append("no update_distance to suggest: a duplicate is as far apart as another pair")
         if self.suggested_merge is not None:
-            lines.append(f"suggested merge_distance:  {self.suggested_merge:.3f}")
+            lines.append(f"suggested merge_distance:  {_digits(self.suggested_merge, *merge_range)}")
         lines += [f"PROBLEM: {p}" for p in self.problems]
         lines.append("verdict: " + ("the model separates them" if self.discriminates and not self.problems
                                     else "do not trust these thresholds"))
         return "\n".join(lines)
 
 
+def _ranges(distances: dict[str, list[tuple[str, str, float]]]) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Where the update and the merge threshold can be: above the first number, up to the second. A group without
+    pairs sets no limit."""
+    def worst(group, fn, missing):
+        return fn((d for _, _, d in distances.get(group, [])), default=missing)
+    duplicate, paraphrase = worst("duplicates", max, -math.inf), worst("paraphrases", max, -math.inf)
+    unrelated = worst("unrelated", min, math.inf)
+    # a duplicate past the merge threshold would be stored twice; one past another fact is a problem of its own
+    merge_low = max(paraphrase, duplicate) if duplicate < unrelated else paraphrase
+    return (duplicate, min(worst("paraphrases", min, math.inf), unrelated)), (merge_low, unrelated)
+
+
+def _digits(value: float, low: float, high: float) -> str:
+    """Three decimals, or all of them when the rounded number would fall outside (low, high]."""
+    short = f"{value:.3f}"
+    return short if low < float(short) <= high else repr(value)
+
+
 def _distance(a: np.ndarray, b: np.ndarray) -> float:
-    return float(np.clip(1.0 - (a @ b) / (np.linalg.norm(a) * np.linalg.norm(b)), 0.0, 2.0))
+    return float(_distances(a[None, :], b)[0])
 
 
 async def calibrate(embedder: Embedder | EmbedderChain, *, paraphrases: list[Pair], unrelated: list[Pair],
@@ -89,13 +114,15 @@ async def calibrate(embedder: Embedder | EmbedderChain, *, paraphrases: list[Pai
     if not paraphrases or not unrelated:
         raise ValueError("calibration needs at least one paraphrase pair and one unrelated pair")
     groups = {"duplicates": list(duplicates), "paraphrases": list(paraphrases), "unrelated": list(unrelated)}
-    texts = sorted({t for pairs in groups.values() for pair in pairs for t in pair})
+    # measure what the store will measure: it strips the texts, and keeps unit vectors in float32
+    texts = sorted({t.strip() for pairs in groups.values() for pair in pairs for t in pair})
     vectors, model_id, position = await chain.embed_from(texts, DOCUMENT)
     if position:
         raise RuntimeError(f"the primary embedder failed and fallback #{position} ({model_id}) answered: this "
                            "would calibrate the wrong model")
-    by_text = {t: np.asarray(v, dtype=np.float64) for t, v in zip(texts, vectors)}
-    distances = {g: [(a, b, _distance(by_text[a], by_text[b])) for a, b in pairs] for g, pairs in groups.items()}
+    by_text = {t: _unit(v) for t, v in zip(texts, vectors)}
+    distances = {g: [(a, b, _distance(by_text[a.strip()], by_text[b.strip()])) for a, b in pairs]
+                 for g, pairs in groups.items()}
 
     def worst(group, fn):
         values = [d for _, _, d in distances[group]]
@@ -103,35 +130,45 @@ async def calibrate(embedder: Embedder | EmbedderChain, *, paraphrases: list[Pai
 
     problems = []
     para_max, unrel_min = worst("paraphrases", max), worst("unrelated", min)
+    (_, update_limit), (merge_low, _) = _ranges(distances)
     suggested_merge = None
     if para_max < unrel_min:
-        suggested_merge = (para_max + unrel_min) / 2
+        suggested_merge = (merge_low + unrel_min) / 2
     else:
         problems.append(f"paraphrases reach {para_max:.3f} but unrelated pairs start at {unrel_min:.3f}: "
                         "no merge threshold separates them with this model")
     suggested_update = None
-    dup_max, para_min = worst("duplicates", max), worst("paraphrases", min)
+    dup_max = worst("duplicates", max)
     if dup_max is not None:
-        if dup_max < para_min:
-            suggested_update = (dup_max + para_min) / 2
-        else:
-            problems.append(f"duplicates reach {dup_max:.3f} and paraphrases start at {para_min:.3f}: "
-                            "the update threshold cannot tell them apart")
+        if dup_max < update_limit:
+            suggested_update = (dup_max + update_limit) / 2
+        elif dup_max >= unrel_min:   # past a paraphrase is allowed (it may be an update), past another fact is not
+            problems.append(f"duplicates reach {dup_max:.3f} but unrelated pairs start at {unrel_min:.3f}: "
+                            "no update threshold separates them with this model")
     if update_distance is not None and merge_distance is not None and not (
             0 <= update_distance < merge_distance <= 2):
         problems.append(f"update_distance {update_distance} and merge_distance {merge_distance}: the store needs "
                         "0 <= update < merge <= 2")
-    if merge_distance is not None and not (para_max < merge_distance <= unrel_min):
-        problems.append(f"merge_distance {merge_distance} is outside ({para_max:.3f}, {unrel_min:.3f}]")
-    if update_distance is not None and dup_max is not None and not (dup_max < update_distance <= para_min):
-        problems.append(f"update_distance {update_distance} is outside ({dup_max:.3f}, {para_min:.3f}]")
+    if merge_distance is not None and not (merge_low < merge_distance <= unrel_min):
+        problems.append(f"merge_distance {merge_distance} is outside ({merge_low:.3f}, {unrel_min:.3f}]")
+    if update_distance is not None and dup_max is None:
+        problems.append(f"update_distance {update_distance} cannot be checked: there are no duplicate pairs")
+    elif update_distance is not None and not (dup_max < update_distance <= update_limit):
+        problems.append(f"update_distance {update_distance} is outside ({dup_max:.3f}, {update_limit:.3f}]")
     return Calibration(model_id, distances, suggested_update, suggested_merge, problems)
 
 
 def load_pairs(path: str) -> dict[str, list[Pair]]:
     with open(path, "rb") as f:
         data = tomllib.load(f)
-    return {g: [tuple(p) for p in data.get(g, [])] for g in ("duplicates", "paraphrases", "unrelated")}
+    groups = {g: data.get(g, []) for g in ("duplicates", "paraphrases", "unrelated")}
+    for g, pairs in groups.items():
+        if not isinstance(pairs, list):
+            raise ValueError(f"{g} must be a list of pairs")
+        for p in pairs:
+            if not (isinstance(p, list) and len(p) == 2 and all(isinstance(t, str) and t.strip() for t in p)):
+                raise ValueError(f"{g}: {p!r:.80} is not a pair of texts")
+    return {g: [tuple(p) for p in pairs] for g, pairs in groups.items()}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -167,7 +204,8 @@ def main(argv: list[str] | None = None) -> int:
     except (EmbeddingError, RuntimeError) as e:
         print(f"could not measure: {e}", file=sys.stderr)
         return EXIT_FAILED
-    print(result.report())
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"   # a character it cannot write is escaped
+    print(result.report().encode(encoding, "backslashreplace").decode(encoding))
     return EXIT_OK if result.discriminates and not result.problems else EXIT_NOT_SEPARATED
 
 

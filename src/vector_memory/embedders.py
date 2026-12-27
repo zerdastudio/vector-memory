@@ -9,7 +9,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
-import re
+import unicodedata
+from collections.abc import Mapping, Set
 from typing import Any, Protocol
 
 import numpy as np
@@ -60,8 +61,12 @@ _STOP = frozenset(
 
 
 def _tokens(text: str) -> list[str]:
-    out = []
-    for word in re.findall(r"[a-z0-9]+", text.lower()):
+    out, chars = [], [" "]
+    # letters, digits and the marks on them, which some alphabets write vowels with; everything else separates words,
+    # and so does a mark on something else (the invisible one after an emoji)
+    for c in text.lower():
+        chars.append(c if c.isalnum() or (unicodedata.category(c)[0] == "M" and chars[-1] != " ") else " ")
+    for word in "".join(chars).split():
         if word in _STOP:
             continue
         if len(word) > 3 and word.endswith("s"):
@@ -93,7 +98,17 @@ class HashingEmbedder:
         return [self._one(t) for t in texts]
 
 
+# They can be iterated too, but they are not lists: a set has no order, and a mapping gives its keys.
+_NOT_LISTS = (str, bytes, bytearray, Mapping, Set)
+
+
 def _checked(vector) -> list[float]:
+    # float() takes "1.5" and True too: a list of those is not a vector
+    if isinstance(vector, _NOT_LISTS):
+        raise EmbeddingError(f"a {type(vector).__name__} instead of a list of numbers")
+    vector = list(vector)
+    if any(isinstance(x, (str, bytes, bytearray, bool, np.bool_)) for x in vector):
+        raise EmbeddingError("a vector with values that are not numbers")
     values = [float(x) for x in vector]
     if not all(math.isfinite(x) for x in values):
         raise EmbeddingError("a vector with values that are not finite")
@@ -110,10 +125,11 @@ def _checked(vector) -> list[float]:
 class EmbedderChain:
     """Tries each embedder in order and returns the vectors with the stamp of the one that answered.
 
-    A reply with the wrong number of vectors, vectors of uneven length, or a vector that is not a list of finite
-    numbers with some length to it counts as a failure, and the next embedder is tried: a broken answer would
-    end up stored next to text it does not describe. So does a reply whose size differs from the size `known`
-    for its stamp (a store passes the sizes it already holds): two sizes under one stamp cannot be compared.
+    A reply that is not a list, or with the wrong number of vectors, vectors of uneven length, or a vector that is
+    not a list of finite numbers with some length to it counts as a failure, and the next embedder is tried: a
+    broken answer would end up stored next to text it does not describe. So does a reply whose size differs from the
+    size `known` for its stamp (a store passes the sizes it already holds): two sizes under one stamp cannot be
+    compared. A tuple in `known` allows more than one size.
     """
 
     def __init__(self, embedders: list[Embedder]):
@@ -129,21 +145,26 @@ class EmbedderChain:
         vectors, model_id, _ = await self.embed_from(texts, kind)
         return vectors, model_id
 
-    async def embed_from(self, texts: list[str], kind: str = DOCUMENT, known: dict[str, int] | None = None
+    async def embed_from(self, texts: list[str], kind: str = DOCUMENT,
+                         known: dict[str, int | tuple[int, ...]] | None = None
                          ) -> tuple[list[list[float]], str, int]:
         """Like `embed`, plus the position in the chain of the embedder that answered (0: the primary)."""
         errors = []
         for position, embedder in enumerate(self.embedders):
             try:
-                vectors = [_checked(v) for v in await embedder.embed(texts, kind)]
+                reply = await embedder.embed(texts, kind)
+                if isinstance(reply, _NOT_LISTS):
+                    raise EmbeddingError(f"a {type(reply).__name__} instead of a list of vectors")
+                vectors = [_checked(v) for v in reply]
                 if len(vectors) != len(texts):
                     raise EmbeddingError(f"{len(vectors)} vectors for {len(texts)} texts")
                 if len({len(v) for v in vectors}) > 1:
                     raise EmbeddingError("vectors of uneven length")
                 expected = (known or {}).get(embedder.model_id)
-                if vectors and expected is not None and len(vectors[0]) != expected:
+                allowed = expected if isinstance(expected, tuple) else (expected,)
+                if vectors and expected is not None and len(vectors[0]) not in allowed:
                     raise EmbeddingError(f"vectors of {len(vectors[0])} numbers under the stamp {embedder.model_id}, "
-                                         f"whose vectors here have {expected}")
+                                         f"whose vectors here have {' or '.join(map(str, allowed))}")
                 if position and embedder.model_id == self.primary:
                     log.warning("embedded with fallback #%d under the primary's own stamp %s: its vectors are "
                                 "compared with the primary's as if the same model made them", position,

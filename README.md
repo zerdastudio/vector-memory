@@ -89,7 +89,7 @@ git clone https://github.com/zerdastudio/vector-memory
 cd vector-memory
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest                    # 80 tests, offline (the live ones are skipped without keys)
+pytest                    # 200 tests, offline (the live ones are skipped without keys)
 python examples/demo.py   # the tour above
 ```
 
@@ -151,7 +151,7 @@ the store uses `update_distance=0.15` and `merge_distance=0.30`: a starting poin
 memories per vector space, so a split after a fallback is visible; `reembed` moves everything into one space.
 It moves vectors, it does not merge: a duplicate added while the spaces were split stays two memories. If a
 backup wrote first under the primary's stamp, the store keeps the backup's size until you `reembed` with the
-primary.
+primary, or until no active memory has that size.
 
 ## The API
 
@@ -167,8 +167,8 @@ All methods are async; `async with MemoryStore(...)` opens and closes the store.
 | `stats()` | a dict: `active`, `forgotten`, `by_model` (memories per vector space) | |
 | `reembed(embedder, batch=64)` | how many memories changed | `ValueError` (batch), `EmbeddingError` |
 
-A call still waiting for the store when it closes raises `StoreClosed`; a call made after `close` opens the
-store again. `recall` returns the best `k` it has, however far: filter on
+A call still at work when the store closes finishes or raises `StoreClosed`, even if another call has opened the
+store again; a call made after `close` opens it again. `recall` returns the best `k` it has, however far: filter on
 `distance` (or on `score`, with a reranker) if a poor match should not count.
 
 ## Calibrating
@@ -183,9 +183,12 @@ three kinds of pairs you write from your own data:
 | paraphrases | the same fact in other words | merge (or update) |
 | unrelated | two different facts | add |
 
-The merge threshold must fall between the farthest paraphrase and the closest unrelated pair. If they overlap,
-no threshold works with that model. It also refuses to calibrate if the primary embedder failed and a fallback
-answered, even one with the same stamp, since that could measure the wrong model.
+The merge threshold must fall between the farthest paraphrase (or a duplicate that is farther still) and the
+closest unrelated pair. If paraphrases and unrelated pairs overlap, no threshold works with that model. It also
+refuses to calibrate if the primary embedder failed and a fallback answered, even one with the same stamp, since
+that could measure the wrong model.
+
+An update threshold you pass can only be checked against duplicates: without any, it is reported as a problem.
 
 The command line exits with 0 when the model separates the pairs (and the thresholds you pass fit), 1 when it
 does not, 2 when nothing was measured because of the setup (no key, no SDK, a missing or incomplete pairs file),
@@ -195,13 +198,18 @@ and 3 when the embedding calls failed.
 
 - Search is exact and brute force (numpy over the vectors of one space): fine for thousands of memories, not
   for millions. Swap in an index if you outgrow it.
-- One process per database file.
-- A merge holds the write lock while the merger (usually an LLM call) runs: other writes wait. `close` waits
+- One `MemoryStore` per database file, in one process: what keeps two copies of a fact from both being added is a
+  lock inside the store, and two stores on the same file can add both. One event loop at a time per store: when an
+  `asyncio.run` has ended, the same store works in the next one, but two loops cannot share it at once.
+- A merge holds the write lock while the merger (usually an LLM call) runs: other writes wait. So does the second
+  question to the embedders when another write has just given their stamp a different size. `close` waits
   for them too; a call still waiting for the store when it closes gets `StoreClosed`.
-- `recall` does not wait for `reembed`: during one, it sees the memories already moved and misses the others.
+- `recall` does not wait for `reembed`: during one, a store that uses the new embedder sees the memories already
+  moved and misses the others, and one that still uses the old embedder sees only those not moved yet.
   A `reembed` that fails halfway leaves two spaces; run it again.
 - A `remember` cancelled while its database write is running still completes that write: SQLite work runs on
-  a thread, and a thread cannot be stopped halfway. The caller sees the cancellation; the memory is there.
+  a thread, and a thread cannot be stopped halfway. The caller sees the cancellation; the memory is there, even
+  if the store is closed right after.
 - The test suite runs offline: in CI the OpenAI and Cohere clients run against stand-in clients. The live
   check is `tests/test_live.py`, skipped without keys: on 14 November 2026 it passed against the OpenAI
   embeddings API (`text-embedding-3-large`), Gemini embeddings through Gemini's OpenAI-compatible endpoint

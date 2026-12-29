@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.0.6 (2026-12-29)
+
+Fixes only: calls and return values stay as they were, and 2.0.5 and 2.0.6 read and write the same files.
+
+- While a `reembed` gave a stamp vectors of another size, or after one that stopped halfway, a `recall` with the new
+  embedder raised an `EmbeddingError` in every store but the one doing the `reembed`, and there too once it had
+  stopped. Now a query may have any size that its stamp has in the file, and finds the memories of that size. In a
+  chain with a fallback, a query still asks first for the size that most memories have, as a new memory does, and for
+  any other only if no embedder answers: as long as a fallback does, the memories already moved are not found until a
+  `reembed` ends, as in 2.0.5. A new memory still has to have one size, and a size that is not in the file is
+  still an error.
+- A call whose embedder or reranker failed after the store was closed raised that error. Now it raises `StoreClosed`,
+  with that error as its `__cause__`.
+- `recall` raises `ValueError` for a score too long for a float from `CohereReranker` too. It raised `OverflowError`.
+- A vector of finite numbers that are not all zeros is kept, however small or large they are: the store brings it to
+  length 1 before it goes to float32. Below about 1e-23 and above about 1e19 it could be refused. The other vectors are
+  stored as before, bit for bit.
+- `calibrate`, without an update threshold to suggest, now says so when the store's default (0.15) would take one of
+  your paraphrases for a duplicate and drop its new words, and up to where to set `update_distance`.
+- If another store on the same file merged a memory while a `reembed` was asking for its vector, the new text got the
+  vector of the old one, and no later `reembed` repaired it. Now the `reembed` asks again, for the new text. It leaves
+  alone a memory that the other store has forgotten, or already moved. One store per file is still the rule.
+- `HashingEmbedder` and `OverlapReranker`, the toys for tests and demos: an invisible sign inside a word (a zero-width
+  joiner or non-joiner, a soft hyphen, a direction mark) no longer cuts it in two, and the two Unicode spellings of an
+  accented letter are the same letter. The toy vectors change only for texts with such signs or spellings: `reembed` does
+  not redo them, so start such a toy store again.
+
+README and docstrings: two words can cancel out in a `HashingEmbedder` vector, so texts that share words are not always
+close; `calibrate` sends its texts together, and the store one at a time.
+
 ## 2.0.5 (2026-12-29)
 
 Fixes only: calls and return values stay as they were, and 2.0.4 and 2.0.5 read and write the same files.

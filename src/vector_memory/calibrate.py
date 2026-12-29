@@ -79,9 +79,11 @@ class Calibration:
             lines.append("no update_distance to suggest: a duplicate is as far apart as another pair")
         if self.suggested_merge is not None:
             lines.append(f"suggested merge_distance:  {_digits(self.suggested_merge, *merge_range)}")
-            if self.suggested_update is None and self.suggested_merge <= _UPDATE:
-                lines.append("  with it, give the store an update_distance below it too: the default, "
-                             f"{_UPDATE}, is not")
+            closest = self.worst("paraphrases", min)   # always below the merge threshold
+            if self.suggested_update is None and closest < _UPDATE:
+                lines.append("  with it, give the store an update_distance below it too, of "
+                             f"{_digits(closest, -math.inf, closest)} or less: with the default, {_UPDATE}, an update")
+                lines.append("  would take the closest paraphrase for a duplicate, and not keep its new words")
         lines += [f"PROBLEM: {p}" for p in self.problems]
         lines.append("verdict: " + ("the model separates them" if self.discriminates and not self.problems
                                     else "do not trust these thresholds"))
@@ -113,6 +115,10 @@ def _distance(a: np.ndarray, b: np.ndarray) -> float:
 async def calibrate(embedder: Embedder | EmbedderChain, *, paraphrases: list[Pair], unrelated: list[Pair],
                     duplicates: list[Pair] = (), update_distance: float | None = None,
                     merge_distance: float | None = None) -> Calibration:
+    """Measure the pairs, and suggest the thresholds that fit them, or say what is wrong.
+
+    The texts go to the embedder together, in one call; a store sends them one at a time. If the model gives a text
+    another vector when other texts are beside it, the distances in the store can differ from these."""
     chain = embedder if isinstance(embedder, EmbedderChain) else EmbedderChain([embedder])
     if not paraphrases or not unrelated:
         raise ValueError("calibration needs at least one paraphrase pair and one unrelated pair")

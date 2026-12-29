@@ -25,7 +25,10 @@ class CohereReranker:
                                           top_n=len(documents))
         scores = [0.0] * len(documents)
         for r in reply.results:
-            scores[r.index] = float(r.relevance_score)
+            try:
+                scores[r.index] = float(r.relevance_score)
+            except OverflowError:   # an integer too long for a float
+                raise ValueError("the reranker returned scores that are not finite numbers") from None
         return scores
 
 

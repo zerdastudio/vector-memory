@@ -79,11 +79,18 @@ _STOP = frozenset(
     "they my your our their me us them do does did not no so if then than but into about".split())
 
 
+# They shape a word, or say which way it runs or where it may be broken: they are written inside words, and are neither
+# a space nor punctuation. The zero-width space (U+200B) is not here: it does separate words.
+_INVISIBLE = dict.fromkeys([0x00AD, 0x061C, 0x180E, *range(0x200C, 0x2010), *range(0x202A, 0x202F), 0x2060,
+                            *range(0x2066, 0x206A), 0xFEFF])
+
+
 def _tokens(text: str) -> list[str]:
     out, chars = [], [" "]
+    text = unicodedata.normalize("NFC", text.translate(_INVISIBLE).lower())   # an accented letter has two spellings
     # letters, digits and the marks on them, which some alphabets write vowels with; everything else separates words,
     # and so does a mark on something else (the invisible one after an emoji)
-    for c in text.lower():
+    for c in text:
         chars.append(c if c.isalnum() or (unicodedata.category(c)[0] == "M" and chars[-1] != " ") else " ")
     for word in "".join(chars).split():
         if word in _STOP:
@@ -97,8 +104,10 @@ def _tokens(text: str) -> list[str]:
 class HashingEmbedder:
     """A bag-of-words embedder: offline, deterministic, free. For tests and demos only.
 
-    Texts that share words come out close, and that is all it knows: "car" and "automobile" are as far apart as
-    "car" and "banana". A real model is what puts paraphrases close together, and `calibrate` is how you check it.
+    Texts that share words usually come out close, and that is all it knows: "car" and "automobile" are as far apart
+    as "car" and "banana". Not always: every word adds or takes 1 in one of `dims` places, and two words that fall in
+    the same place can cancel out, more often with few `dims`. A real model is what puts paraphrases close together,
+    and `calibrate` is how you check it.
     """
 
     def __init__(self, dims: int = 256, *, name: str = "hashing-bow"):
@@ -135,6 +144,22 @@ def _said(e: BaseException) -> str:
         return "(an error that cannot be printed)"
 
 
+def _unit(vector) -> np.ndarray:
+    """The vector as the store keeps it: one of length 1, in float32."""
+    v = np.asarray(vector, dtype=np.float64)   # in float32 the squares of very small numbers lose their digits
+    if v.ndim != 1:   # a chain of the user's own may give anything
+        raise EmbeddingError(f"an array of {v.ndim} dimensions instead of one vector")
+    with np.errstate(all="ignore"):   # whatever numpy is told to raise: the chain has accepted this vector
+        norm = float(np.linalg.norm(v))
+    if v.size and not 1e-100 < norm < 1e100:   # here the squares are lost in float64 too: measure it by its largest
+        with np.errstate(all="ignore"):        # zeros, and what is not finite, become NaN
+            v = v / np.abs(v).max()
+            norm = float(np.linalg.norm(v))
+    if not np.isfinite(norm) or norm == 0:
+        raise ValueError("cannot store a zero or non-finite vector")
+    return (v / norm).astype(np.float32)
+
+
 def _checked(vector) -> list[float]:
     if isinstance(vector, _NOT_LISTS):
         raise EmbeddingError(f"a {type(vector).__name__} instead of a list of numbers")
@@ -144,13 +169,11 @@ def _checked(vector) -> list[float]:
     values = [float(x) for x in vector]
     if not all(math.isfinite(x) for x in values):
         raise EmbeddingError("a vector with values that are not finite")
-    with np.errstate(all="ignore"):   # the store keeps float32: check the vector as it will be kept
-        v32 = np.asarray(values, dtype=np.float32)
-        norm = float(np.linalg.norm(v32))
-    if not np.isfinite(v32).all() or not math.isfinite(norm):
-        raise EmbeddingError("a vector that overflows float32")
-    if norm == 0:
-        raise EmbeddingError("an empty vector, or one of zeros (in float32)")
+    try:
+        with np.errstate(all="ignore"):
+            _unit(values)   # as the store will keep it: only its direction counts, not how small or large it is
+    except ValueError:
+        raise EmbeddingError("an empty vector, or one of zeros") from None
     return values
 
 

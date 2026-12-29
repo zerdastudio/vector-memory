@@ -11,7 +11,7 @@ from .embedders import (DOCUMENT, QUERY, Embedder, EmbedderChain, EmbeddingError
 from .rerank import CohereReranker, OverlapReranker
 from .store import ADD, MERGE, UPDATE, Decision, Hit, MemoryStore, Reranker, StoreClosed
 
-__version__ = "2.0.5"
+__version__ = "2.0.6"
 
 __all__ = [
     "Calibration", "calibrate", "DOCUMENT", "QUERY", "Embedder", "EmbedderChain", "EmbeddingError",

@@ -14,7 +14,7 @@ from typing import Awaitable, Callable, Protocol
 
 import numpy as np
 
-from .embedders import DOCUMENT, QUERY, Embedder, EmbedderChain, EmbeddingError
+from .embedders import DOCUMENT, QUERY, Embedder, EmbedderChain, EmbeddingError, _unit
 
 log = logging.getLogger("vector_memory")
 
@@ -122,16 +122,6 @@ class Hit:
     score: float | None = None   # the reranker's score, when one was used
 
 
-def _unit(vector) -> np.ndarray:
-    v = np.asarray(vector, dtype=np.float64)   # in float32 the squares of very small numbers lose their digits
-    if v.ndim != 1:   # a chain of the user's own may give anything
-        raise EmbeddingError(f"an array of {v.ndim} dimensions instead of one vector")
-    norm = float(np.linalg.norm(v))
-    if not np.isfinite(norm) or norm == 0:
-        raise ValueError("cannot store a zero or non-finite vector")
-    return (v / norm).astype(np.float32)
-
-
 def _distances(matrix: np.ndarray, vector: np.ndarray) -> np.ndarray:
     """Cosine distances between unit vectors: half the square of what separates them. `calibrate` measures with this
     too. Unlike a matrix product, it gives a row the same number whatever rows are beside it, and 0 to a vector and
@@ -166,6 +156,9 @@ class MemoryStore:
 
     A vector space is a stamp and a size: the store only compares vectors that share both, and it refuses a
     vector whose size differs from the one its stamp already has here (the chain then tries the next embedder).
+    When the file has two sizes under one stamp (a `reembed` that is running, or that stopped halfway), a new memory
+    has to have the most common one, and a query may have any of them: it finds the memories of its own size. In a
+    chain with a fallback, a query goes first where a new memory would go.
     """
 
     def __init__(self, path: str, embedder: Embedder | EmbedderChain, *, update_distance: float = _UPDATE,
@@ -214,11 +207,12 @@ class MemoryStore:
                 raise
         return await asyncio.get_running_loop().run_in_executor(pool, job)
 
-    def _still_open(self, conn: sqlite3.Connection) -> None:
+    def _still_open(self, conn: sqlite3.Connection, failure: Exception | None = None) -> None:
         """For a call that has waited (for an embedder, a reranker or the write lock): if the store was closed
-        meanwhile, the call ends here, even when another one has opened the store again."""
+        meanwhile, the call ends here, even when another one has opened the store again. `failure`: how the waiting
+        ended, if it was with an error."""
         if self._conn is not conn:
-            raise StoreClosed("the store was closed while this call was waiting")
+            raise StoreClosed("the store was closed while this call was waiting") from failure
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path)
@@ -238,40 +232,57 @@ class MemoryStore:
             raise
         return conn
 
-    def _load_dims(self, conn, warn: bool = False) -> dict[str, int]:
-        """The vector size of each stamp in this file: the most common one, if a stamp has two."""
+    def _load_dims(self, conn, warn: bool = False) -> dict[str, list[int]]:
+        """The vector sizes of each stamp in this file, the most common first."""
         sizes: dict[str, list[tuple[int, int]]] = {}
         for model_id, dims, count in conn.execute(_SIZES):
             sizes.setdefault(model_id, []).append((count, dims))
         for model_id, found in sizes.items():
             if warn and len(found) > 1:
-                log.warning("%s has vectors of %s sizes in this file: only the most common is used; run reembed",
+                log.warning("%s has vectors of %s sizes in this file: only the most common is used for a new memory, "
+                            "and a recall finds only the memories of its own size; run reembed",
                             model_id, sorted(d for _, d in found))
-        return {model_id: max(found)[1] for model_id, found in sizes.items()}
+        return {model_id: [d for _, d in sorted(found, reverse=True)] for model_id, found in sizes.items()}
 
     async def _known_dims(self, reading: bool = False) -> dict[str, int | tuple[int, ...]]:
         """Read from the file every time: a copy kept here could go stale after an error or a cancellation.
 
-        While a reembed changes the size of a stamp, a new memory has to have the new one, and a query may have
-        any: it finds the memories already moved, or the ones still to move. Until the new size is known, a query of
-        any size goes through."""
+        A new memory has to have one size: the most common, or the new one while a reembed of this store changes it. A
+        query may have any that its stamp has in the file, whoever is moving the memories or was stopped halfway: it
+        finds the ones already moved, or the ones still to move. While a reembed of this store does not know the new
+        size yet, a query of any size goes through."""
         return await self._db(self._sizes_now, reading)
 
     def _sizes_now(self, conn, reading: bool) -> dict[str, int | tuple[int, ...]]:
-        known = self._load_dims(conn)
-        if self._moving is not None:
-            stamp, sizes = self._moving
-            if sizes is not None:
-                known[stamp] = sizes if reading and len(sizes) > 1 else sizes[0]
-            elif reading:
-                known.pop(stamp, None)
-        return known
+        found = self._load_dims(conn)
+        stamp, moving = self._moving or (None, None)
+        if not reading:
+            known = {model_id: sizes[0] for model_id, sizes in found.items()}
+            return known if moving is None else {**known, stamp: moving[0]}
+        if moving is not None:
+            found[stamp] = [*moving, *found.get(stamp, [])]
+        elif stamp is not None:
+            found.pop(stamp, None)
+        # in order: how many memories have each size is not a change
+        every = {model_id: tuple(sorted(set(sizes), reverse=True)) for model_id, sizes in found.items()}
+        return {model_id: sizes if len(sizes) > 1 else sizes[0] for model_id, sizes in every.items()}
 
     def _overtaken(self, known: dict, now: dict, position: int | None) -> bool:
         """Whether an embedder asked before the one that answered (any of them, for None: nobody did) had to give a
         size that is no longer the one its stamp has: it may have been refused for nothing."""
         return any(known.get(e.model_id) != now.get(e.model_id)
                    for e in getattr(self.chain, "embedders", ())[:position])
+
+    async def _asked_first(self, known: dict) -> dict:
+        """The sizes to ask a query with. When the chain has a fallback, a new memory goes to the first embedder that
+        gives the most common size of its stamp, and a query has to look there first."""
+        stamps = [e.model_id for e in getattr(self.chain, "embedders", ())]
+        moving = self._moving and self._moving[0]
+        split = {m for m in known if len(stamps) > 1 and isinstance(known[m], tuple) and m != moving}
+        if not split:
+            return known
+        written = await self._known_dims()
+        return {**known, **{m: written[m] for m in split if m in written}}
 
     async def open(self) -> "MemoryStore":
         self._enter_loop()
@@ -392,10 +403,12 @@ class MemoryStore:
                 vectors, model_id, position = await self.chain.embed_from([text], DOCUMENT, asked_with)
                 vector = _unit(vectors[0])
                 break
-            except EmbeddingError:
-                if not left or self._conn is not conn:
+            except Exception as e:
+                self._still_open(conn, e)
+                if not left or not isinstance(e, EmbeddingError):
                     raise
                 now = await self._known_dims()
+                self._still_open(conn, e)
                 if not self._overtaken(asked_with, now, None):
                     raise
                 asked_with = now
@@ -509,17 +522,24 @@ class MemoryStore:
         conn = self._conn
         async with self._write_lock:
             self._still_open(conn)
-            rows = await self._db(lambda conn: conn.execute(
-                "SELECT id, text, model_id, dims FROM memories WHERE status = 'active' ORDER BY id").fetchall())
             try:
-                return await _Move(self, embedder, batch, rows).run()
+                return await _Move(self, embedder, batch, await self._db(self._active)).run()
             finally:
                 self._moving = None
 
-    def _set_vector(self, conn, memory_id, model_id, vector) -> None:
-        conn.execute("UPDATE memories SET model_id = ?, dims = ?, vector = ? WHERE id = ?",
-                           (model_id, int(vector.shape[0]), vector.astype(np.float32).tobytes(), memory_id))
+    @staticmethod
+    def _active(conn) -> list[tuple]:
+        return conn.execute(
+            "SELECT id, text, model_id, dims FROM memories WHERE status = 'active' ORDER BY id").fetchall()
+
+    def _set_vector(self, conn, memory_id, text, model_id, vector) -> tuple | None:
+        """Write the vector of `text`. If another store on this file has rewritten the memory meanwhile, or forgotten
+        it, nothing is written, and the row comes back as it is now."""
+        written = conn.execute(
+            "UPDATE memories SET model_id = ?, dims = ?, vector = ? WHERE id = ? AND text = ? AND status = 'active'",
+            (model_id, int(vector.shape[0]), vector.astype(np.float32).tobytes(), memory_id, text))
         conn.commit()
+        return None if written.rowcount else self._row(conn, "id, text, model_id, dims, status", memory_id)
 
     # ---- reading --------------------------------------------------------------------------------------------
 
@@ -541,15 +561,20 @@ class MemoryStore:
         conn = self._conn
         pool_size = max(3 * k if candidates is None else candidates, k) if reranker is not None else k
         known = await self._known_dims(reading=True)
+        asked_with = await self._asked_first(known)
         vector = model_id = None
         for left in reversed(range(_ASKS)):
             refused = None
             try:
-                vectors, stamp, position = await self.chain.embed_from([query], QUERY, known)
+                vectors, stamp, position = await self.chain.embed_from([query], QUERY, asked_with)
                 vector, model_id = _unit(vectors[0]), stamp
-            except EmbeddingError as e:
-                if self._conn is not conn:
+            except Exception as e:
+                self._still_open(conn, e)
+                if not isinstance(e, EmbeddingError):
                     raise
+                if left and asked_with != known:   # nobody has that size: any that is in the file will do
+                    asked_with = known
+                    continue
                 refused, position = e, None   # an answer of the question before may still be good
             self._still_open(conn)
 
@@ -562,18 +587,23 @@ class MemoryStore:
             now, found = await self._db(search)
             if found is not None:
                 break
+            self._still_open(conn, refused)
             if refused is not None and not (left and self._overtaken(known, now, None)):
                 raise refused
             if not left or now == known:
                 have = now[model_id] if isinstance(now[model_id], tuple) else (now[model_id],)
                 raise EmbeddingError(f"a query of {len(vector)} numbers under the stamp {model_id}, whose vectors here "
                                      f"have {' or '.join(map(str, have))}")
-            known = now
+            known, asked_with = now, await self._asked_first(now)
         hits, others = found
         if others:
             log.warning("recall searched only memories made by %s; %s are in other spaces", model_id, others)
         if reranker is not None and hits:
-            scores = await reranker.rerank(query, [h.text for h in hits])
+            try:
+                scores = await reranker.rerank(query, [h.text for h in hits])
+            except Exception as e:
+                self._still_open(conn, e)
+                raise
             self._still_open(conn)
             if len(scores) != len(hits):
                 raise ValueError(f"the reranker returned {len(scores)} scores for {len(hits)} documents")
@@ -693,10 +723,12 @@ class _Move:
             up = await self._answers(self._draw(self.own))
         if up:
             await self._move([r for r in self.own if r[3] != self.size])
-        every = [r[0] for r in self.rows]
-        left = [r[0] for r in self.rows if r[0] not in self.done
+        mine = {r[0] for r in self.rows}   # as they are now: another store may have forgotten one, or moved it
+        rows = [r for r in await self.store._db(self.store._active) if r[0] in mine]
+        every = [r[0] for r in rows]
+        left = [r[0] for r in rows if r[0] not in self.done
                 and (r[2] != self.stamp or self.size not in (None, r[3]))]
-        unsure = [r[0] for r in self.own] if self.size is None else []
+        unsure = [r[0] for r in rows if r[2] == self.stamp] if self.size is None else []
         said = []
         if left:
             said.append(f"{len(left)} of {len(every)} memories were not moved to {self.stamp}: ids "
@@ -754,6 +786,9 @@ class _Move:
                         return False
                 continue
             for row, v in zip(part, vectors):
-                await self.store._db(self.store._set_vector, row[0], self.stamp, _unit(v))
-                self.done.add(row[0])
+                now = await self.store._db(self.store._set_vector, row[0], row[1], self.stamp, _unit(v))
+                if now is None or (now[1] == row[1] and now[4] == "active"):   # written, or a trigger skipped it
+                    self.done.add(row[0])
+                elif now[4] == "active" and now[2:4] != (self.stamp, self.size):
+                    waiting.append([now])   # another text: ask again, for the one it has now
         return True

@@ -89,7 +89,7 @@ git clone https://github.com/zerdastudio/vector-memory
 cd vector-memory
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest                    # 288 tests, offline (the live ones are skipped without keys)
+pytest                    # 380 tests, offline (the live ones are skipped without keys)
 python examples/demo.py   # the tour above
 ```
 
@@ -135,7 +135,10 @@ the store uses `update_distance=0.15` and `merge_distance=0.30`: a starting poin
 1. **Embed** the text through the chain. The first embedder that answers with the right number of finite
    vectors of even length wins, and its id is the vector's stamp. An answer whose size differs from the size its
    stamp already has in the store is refused too, and the chain goes on: two sizes under one stamp (a backup
-   endpoint serving another model under the same name) cannot be compared.
+   endpoint serving another model under the same name) cannot be compared. Only when the file already has both
+   sizes, because a `reembed` is running or stopped halfway, a query may have either: it finds the memories of its
+   own size. A new memory has to have the most common one, or the new one while this store is doing the `reembed`.
+   In a chain with a fallback, a query asks for the most common size first too, and goes where a new memory goes.
 2. **Find the nearest** active memory **in the same space**, that is the same stamp and the same size. Vectors
    from different models are never compared: the numbers would look fine and mean nothing.
 3. **Decide**, under one lock so two copies of a fact arriving together cannot both be added:
@@ -168,8 +171,9 @@ All methods are async; `async with MemoryStore(...)` opens and closes the store.
 | `reembed(embedder, batch=64)` | how many memories changed | `ValueError` (batch, or a chain instead of one embedder), `EmbeddingError` (some memories could not be moved: it says which) |
 
 A call still at work when the store closes finishes or raises `StoreClosed`, even if another call has opened the
-store again; a call made after `close`, even while that `close` has not finished, opens it again. `recall` returns the best `k` it has, however far: filter on
-`distance` (or on `score`, with a reranker) if a poor match should not count.
+store again. If its embedder or its reranker failed meanwhile, that error is the `__cause__` of the `StoreClosed`. A
+call made after `close`, even while that `close` has not finished, opens it again. `recall` returns the best `k` it
+has, however far: filter on `distance` (or on `score`, with a reranker) if a poor match should not count.
 
 ## Calibrating
 
@@ -189,7 +193,13 @@ refuses to calibrate if the primary embedder failed and a fallback answered, eve
 that could measure the wrong model.
 
 An update threshold you pass can only be checked against duplicates: without any, it is reported as a problem. It
-has to stay below the paraphrases too: an update keeps the old text only, and the new words would be lost.
+has to stay below the paraphrases too: an update keeps the old text only, and the new words would be lost. When there
+is no `update_distance` to suggest and the default would take one of your paraphrases for a duplicate, the report says
+up to where to set it: pass that to the store with the merge threshold.
+
+`calibrate` sends all its texts to the embedder in one call, and the store sends one text at a time. With a model that
+gives a text another vector when other texts are beside it, the distances in the store can differ from the measured
+ones.
 
 The command line exits with 0 when the model separates the pairs (and the thresholds you pass fit), 1 when it
 does not, 2 when nothing was measured because of the setup (no key, no SDK, a missing or incomplete pairs file),
@@ -208,7 +218,11 @@ and 3 when the embedding calls failed.
 - On Python 3.11 and 3.12 an embedder runs in a task of its own: it cannot reset a `ContextVar` with a token that it got
   from the caller.
 - `recall` does not wait for `reembed`: during one, a store that uses the new embedder sees the memories already
-  moved and misses the others, and one that still uses the old embedder sees only those not moved yet.
+  moved and misses the others, and one that still uses the old embedder sees only those not moved yet. If the
+  `reembed` stops halfway, it stays so until you run it again. In a chain with a fallback, a query goes where a
+  new memory goes: to the first embedder that gives the size most memories of its stamp have. So as long as a fallback
+  answers in place of the new embedder, the memories already moved are not found until a `reembed` ends. With one
+  embedder, or with the fallbacks down, they are.
   A text that the embedder refuses does not stop the others: `reembed` moves them, then raises an `EmbeddingError`
   that says which memories were left in the old space. Run it again.
 - If the primary goes down during a merge and a fallback embeds the merged text, that memory moves to the fallback's

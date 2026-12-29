@@ -117,8 +117,8 @@ def test_reembed_batch_is_validated(tmp_path, bad):
         run(store(tmp_path).reembed(HashingEmbedder(8), batch=bad))
 
 
-@pytest.mark.parametrize("bad", [[1e39, 1.0], [1e-46, 0.0], [1e20, 1e20]])
-def test_vectors_broken_in_float32_fall_back(bad):
+@pytest.mark.parametrize("bad", [[], [0.0, 0.0], [float("inf"), 1.0], [float("nan"), 1.0]])
+def test_vectors_without_a_direction_fall_back(bad):
     class Big:
         model_id = "big@2"
 

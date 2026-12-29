@@ -5,6 +5,8 @@ import asyncio
 import concurrent.futures
 import logging
 import math
+import os
+import random
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -47,6 +49,11 @@ _SIZES_INDEX = "CREATE INDEX IF NOT EXISTS memories_sizes ON memories (status, m
 
 Merger = Callable[[str, str], Awaitable[str]]
 
+_UPDATE = 0.15   # the default update_distance; `calibrate` says when a threshold it suggests does not go with it
+_ASKS = 4       # how many times a call asks for its vector, at most, if the sizes in the file change while it waits
+_PATIENCE = 3   # calls in a row that a reembed sees fail before it checks that the embedder answers at all
+_SAMPLES = 8    # texts it checks that with, drawn at random, when none has been answered yet
+
 
 class StoreClosed(RuntimeError):
     """The store was closed while a call was waiting for it. Open it again to go on."""
@@ -54,9 +61,41 @@ class StoreClosed(RuntimeError):
 
 def _fraction(name: str, value) -> float:
     # NaN and the infinities fail the comparison too, and an integer of any length can be compared
-    if not (isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1):
+    if not (isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool)
+            and 0 <= value <= 1):
         raise ValueError(f"{name} must be a number from 0 to 1, not {value!r}")
     return float(value)
+
+
+def _fixed(path) -> str:
+    """The path of the file, whatever the working directory is later. Memory and a temporary file have no path. A
+    name that begins with "file:" stays as it is too: SQLite may be built to read it as a URI."""
+    name = os.fsdecode(path)
+    if name in ("", ":memory:") or name.startswith("file:") or os.path.isabs(name):
+        return name
+    return os.path.join(os.getcwd(), name)
+
+
+def _plain_id(memory_id):
+    # sqlite3 takes a numpy integer for a blob
+    return int(memory_id) if isinstance(memory_id, np.integer) else memory_id
+
+
+def _fits(known: dict, model_id: str, size: int) -> bool:
+    allowed = known.get(model_id)
+    return allowed is None or size in (allowed if isinstance(allowed, tuple) else (allowed,))
+
+
+def _ranges_of(ids: list[int], among: list[int]) -> str:
+    """The ids, with a dash where none of `among` is left out: 3, 7-12."""
+    wanted, runs, last = set(ids), [], None
+    for i in among:
+        if i in wanted:
+            if last is None:
+                runs.append([i, i])
+            runs[-1][1] = i
+        last = i if i in wanted else None
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
 
 
 class Reranker(Protocol):
@@ -85,6 +124,8 @@ class Hit:
 
 def _unit(vector) -> np.ndarray:
     v = np.asarray(vector, dtype=np.float64)   # in float32 the squares of very small numbers lose their digits
+    if v.ndim != 1:   # a chain of the user's own may give anything
+        raise EmbeddingError(f"an array of {v.ndim} dimensions instead of one vector")
     norm = float(np.linalg.norm(v))
     if not np.isfinite(norm) or norm == 0:
         raise ValueError("cannot store a zero or non-finite vector")
@@ -92,8 +133,15 @@ def _unit(vector) -> np.ndarray:
 
 
 def _distances(matrix: np.ndarray, vector: np.ndarray) -> np.ndarray:
-    """Cosine distances between unit vectors. `calibrate` measures with this too."""
-    return np.clip(1.0 - matrix @ vector, 0.0, 2.0)   # rounding can dip just below zero
+    """Cosine distances between unit vectors: half the square of what separates them. `calibrate` measures with this
+    too. Unlike a matrix product, it gives a row the same number whatever rows are beside it, and 0 to a vector and
+    itself. The sum is in float64 and the result in float32: two pairs at the same distance stay equal, and
+    `calibrate` does not find a gap in their last digit."""
+    out = np.empty(len(matrix), dtype=np.float32)
+    for i in range(0, len(matrix), 256):   # in blocks that stay in the processor's cache
+        apart = matrix[i:i + 256] - vector
+        out[i:i + 256] = np.square(apart, out=apart).sum(axis=1, dtype=np.float64)
+    return np.clip(out / 2, 0.0, 2.0)
 
 
 class MemoryStore:
@@ -120,12 +168,12 @@ class MemoryStore:
     vector whose size differs from the one its stamp already has here (the chain then tries the next embedder).
     """
 
-    def __init__(self, path: str, embedder: Embedder | EmbedderChain, *, update_distance: float = 0.15,
+    def __init__(self, path: str, embedder: Embedder | EmbedderChain, *, update_distance: float = _UPDATE,
                  merge_distance: float = 0.30, merger: Merger | None = None, reinforce: float = 0.05,
                  clock: Callable[[], float] = time.time):
         if not 0 <= update_distance < merge_distance <= 2:
             raise ValueError("need 0 <= update_distance < merge_distance <= 2")
-        self.path = path
+        self.path = _fixed(path)   # a later change of working directory must not open another file
         self.chain = embedder if isinstance(embedder, EmbedderChain) else EmbedderChain([embedder])
         self.update_distance = update_distance
         self.merge_distance = merge_distance
@@ -207,7 +255,10 @@ class MemoryStore:
         While a reembed changes the size of a stamp, a new memory has to have the new one, and a query may have
         any: it finds the memories already moved, or the ones still to move. Until the new size is known, a query of
         any size goes through."""
-        known = await self._db(self._load_dims)
+        return await self._db(self._sizes_now, reading)
+
+    def _sizes_now(self, conn, reading: bool) -> dict[str, int | tuple[int, ...]]:
+        known = self._load_dims(conn)
         if self._moving is not None:
             stamp, sizes = self._moving
             if sizes is not None:
@@ -215,6 +266,12 @@ class MemoryStore:
             elif reading:
                 known.pop(stamp, None)
         return known
+
+    def _overtaken(self, known: dict, now: dict, position: int | None) -> bool:
+        """Whether an embedder asked before the one that answered (any of them, for None: nobody did) had to give a
+        size that is no longer the one its stamp has: it may have been refused for nothing."""
+        return any(known.get(e.model_id) != now.get(e.model_id)
+                   for e in getattr(self.chain, "embedders", ())[:position])
 
     async def open(self) -> "MemoryStore":
         self._enter_loop()
@@ -329,13 +386,30 @@ class MemoryStore:
             raise ValueError("an empty text is not a memory")
         await self.open()
         conn = self._conn
-        vectors, model_id, _ = await self.chain.embed_from([text], DOCUMENT, await self._known_dims())
-        vector = _unit(vectors[0])
+        asked_with = await self._known_dims()
+        for left in reversed(range(_ASKS)):
+            try:
+                vectors, model_id, position = await self.chain.embed_from([text], DOCUMENT, asked_with)
+                vector = _unit(vectors[0])
+                break
+            except EmbeddingError:
+                if not left or self._conn is not conn:
+                    raise
+                now = await self._known_dims()
+                if not self._overtaken(asked_with, now, None):
+                    raise
+                asked_with = now
         async with self._write_lock:   # decide and write as one step: two copies of a fact cannot both be added
             self._still_open(conn)
             known = await self._known_dims()   # again: another write may have come first
-            if known.get(model_id, len(vector)) != len(vector):   # and given the stamp another size: ask again
-                vector, model_id = await self._embed_to_write(text, known)
+            # and changed the size of the stamp that answered, or of one that was refused before it: ask again
+            if not _fits(known, model_id, len(vector)) or self._overtaken(asked_with, known, position):
+                try:
+                    vector, model_id = await self._embed_to_write(text, known)
+                except EmbeddingError:
+                    if not _fits(known, model_id, len(vector)):
+                        raise
+                    # the answer that was there already is still good
             nearest = await self._db(self._nearest, vector, model_id)
             others = await self._db(self._other_spaces, model_id, len(vector))
             if others:
@@ -399,6 +473,7 @@ class MemoryStore:
             await self._db(self._forget, memory_id, reason)
 
     def _forget(self, conn, memory_id: int, reason: str) -> None:
+        memory_id = _plain_id(memory_id)
         row = self._row(conn, "text", memory_id)
         if row is None:
             raise KeyError(memory_id)
@@ -411,60 +486,35 @@ class MemoryStore:
     @staticmethod
     def _row(conn, columns: str, memory_id: int) -> tuple | None:
         try:
-            return conn.execute(f"SELECT {columns} FROM memories WHERE id = ?", (memory_id,)).fetchone()
+            return conn.execute(f"SELECT {columns} FROM memories WHERE id = ?", (_plain_id(memory_id),)).fetchone()
         except OverflowError:   # beyond 64 bits: no memory can have this id
             return None
 
     async def reembed(self, embedder: Embedder, batch: int = 64) -> int:
         """Re-embed every active memory with `embedder`, so they all share its space. Returns how many changed.
 
-        Memories already stamped by `embedder` are kept, unless their size differs from what it gives now (a
-        backup that wrote first under the same stamp): then they are redone too. Duplicates made while the spaces were split stay two memories: re-embedding moves vectors, it does not
-        merge. If it fails halfway, the memories done so far are in the new space and the rest in the old ones.
+        Memories already stamped by `embedder` are kept, unless their size differs from what it gives now (a backup
+        that wrote first under the same stamp): then they are redone too. Duplicates made while the spaces were split
+        stay two memories: re-embedding moves vectors, it does not merge.
+
+        A text that the embedder refuses does not stop the others: they are moved, and at the end an EmbeddingError
+        says which memories were left behind. When the embedder answers nothing any more it stops early, with the same
+        error. The memories done so far are in the new space and the rest in the old ones: run it again.
         """
         if not isinstance(batch, int) or isinstance(batch, bool) or batch < 1:
             raise ValueError(f"batch must be an integer >= 1, not {batch!r}")
+        if isinstance(embedder, EmbedderChain):
+            raise ValueError("reembed takes one embedder, not a chain: all the memories have to share one space")
         await self.open()
         conn = self._conn
-        chain = EmbedderChain([embedder])
-        stamp = embedder.model_id
-        changed = 0
-        size: int | None = None
-
-        def learn(vectors):
-            nonlocal size
-            size = len(vectors[0])
-            self._moving = (stamp, (size, *sorted(before - {size})))
-
-        async def move(rows):
-            nonlocal changed
-            for start in range(0, len(rows), batch):
-                part = rows[start:start + batch]
-                known = {stamp: size} if size is not None else None
-                vectors, model_id, _ = await chain.embed_from([r[1] for r in part], DOCUMENT, known)
-                learn(vectors)
-                for row, v in zip(part, vectors):
-                    vector = _unit(v)
-                    await self._db(self._set_vector, row[0], model_id, vector)
-                    changed += 1
-
         async with self._write_lock:
             self._still_open(conn)
-            self._moving = (stamp, None)
+            rows = await self._db(lambda conn: conn.execute(
+                "SELECT id, text, model_id, dims FROM memories WHERE status = 'active' ORDER BY id").fetchall())
             try:
-                rows = await self._db(lambda conn: conn.execute(
-                    "SELECT id, text, model_id, dims FROM memories WHERE status = 'active' ORDER BY id").fetchall())
-                others = [r for r in rows if r[2] != stamp]
-                own = [r for r in rows if r[2] == stamp]
-                before = {r[3] for r in own}      # the sizes the stamp had
-                await move(others)
-                if own and size is None:      # nothing else to move: ask the embedder what size it gives now
-                    vectors, _, _ = await chain.embed_from([own[0][1]], DOCUMENT)
-                    learn(vectors)
-                await move([r for r in own if r[3] != size])
+                return await _Move(self, embedder, batch, rows).run()
             finally:
                 self._moving = None
-        return changed
 
     def _set_vector(self, conn, memory_id, model_id, vector) -> None:
         conn.execute("UPDATE memories SET model_id = ?, dims = ?, vector = ? WHERE id = ?",
@@ -479,20 +529,47 @@ class MemoryStore:
         fewer than `k`) are reordered by its scores, and the best `k` of those come back. `False` means no reranker,
         like `None`.
 
-        What changed while the reranker was working: a memory forgotten meanwhile is left out, and one rewritten by
-        a merge comes back with its new text (its score is the one given to the old text), unless the merge moved
-        it to another space: then it is left out too."""
+        What changed while the reranker was working: a memory forgotten meanwhile is left out, and the others come
+        back with the text, the confidence and the stamp they have now (the score is the one given to the old text).
+        A memory whose text changed, and that is now in another space, is left out: its distance is not known. One
+        moved to another space with the same text comes back, with the distance it had."""
         if reranker is False:   # what `flag and Reranker()` gives
             reranker = None
         if k < 1:
             raise ValueError("k must be at least 1")
         await self.open()
         conn = self._conn
-        vectors, model_id, _ = await self.chain.embed_from([query], QUERY, await self._known_dims(reading=True))
-        self._still_open(conn)
-        vector = _unit(vectors[0])
-        pool_size = max(candidates or 3 * k, k) if reranker is not None else k
-        hits, others = await self._db(self._search, vector, model_id, pool_size, min_confidence, reranker is None)
+        pool_size = max(3 * k if candidates is None else candidates, k) if reranker is not None else k
+        known = await self._known_dims(reading=True)
+        vector = model_id = None
+        for left in reversed(range(_ASKS)):
+            refused = None
+            try:
+                vectors, stamp, position = await self.chain.embed_from([query], QUERY, known)
+                vector, model_id = _unit(vectors[0]), stamp
+            except EmbeddingError as e:
+                if self._conn is not conn:
+                    raise
+                refused, position = e, None   # an answer of the question before may still be good
+            self._still_open(conn)
+
+            def search(conn):   # one job: the sizes cannot change between the check and the search
+                now = self._sizes_now(conn, reading=True)
+                fits = vector is not None and _fits(now, model_id, len(vector))
+                if not fits or (left and refused is None and self._overtaken(known, now, position)):
+                    return now, None
+                return now, self._search(conn, vector, model_id, pool_size, min_confidence, reranker is None)
+            now, found = await self._db(search)
+            if found is not None:
+                break
+            if refused is not None and not (left and self._overtaken(known, now, None)):
+                raise refused
+            if not left or now == known:
+                have = now[model_id] if isinstance(now[model_id], tuple) else (now[model_id],)
+                raise EmbeddingError(f"a query of {len(vector)} numbers under the stamp {model_id}, whose vectors here "
+                                     f"have {' or '.join(map(str, have))}")
+            known = now
+        hits, others = found
         if others:
             log.warning("recall searched only memories made by %s; %s are in other spaces", model_id, others)
         if reranker is not None and hits:
@@ -532,7 +609,7 @@ class MemoryStore:
         return hits, others
 
     def _still_there(self, conn, hits: list[Hit], vector: np.ndarray, k: int) -> list[Hit]:
-        """The first `k` hits that are still active, with the text they have now, and their use counted."""
+        """The first `k` hits that are still active, as they are now, and their use counted."""
         kept = []
         for h in hits:
             row = self._row(conn, "text, confidence, status, model_id, dims, vector", h.id)
@@ -541,8 +618,9 @@ class MemoryStore:
             if row[0] != h.text:
                 if row[3:5] != (h.model_id, vector.shape[0]):
                     continue           # rewritten into another space: this query cannot be compared with it
-                h.text, h.confidence = row[:2]
+                h.text = row[0]
                 h.distance = float(_distances(np.frombuffer(row[5], dtype=np.float32)[None, :], vector)[0])
+            h.confidence, h.model_id = row[1], row[3]
             kept.append(h)
             if len(kept) == k:
                 break
@@ -551,8 +629,12 @@ class MemoryStore:
 
     def _count_hits(self, conn, hits: list[Hit]) -> None:
         if hits:
-            conn.executemany("UPDATE memories SET hits = hits + 1 WHERE id = ?", [(h.id,) for h in hits])
-            conn.commit()
+            try:
+                conn.executemany("UPDATE memories SET hits = hits + 1 WHERE id = ?", [(h.id,) for h in hits])
+                conn.commit()
+            except sqlite3.OperationalError as e:   # read-only, or another program is writing: the answer is there
+                conn.rollback()
+                log.debug("the hits of this recall are not counted: %s", e)
 
     async def get(self, memory_id: int) -> dict:
         await self.open()
@@ -568,7 +650,7 @@ class MemoryStore:
         def read(conn):
             try:
                 return conn.execute("SELECT text, reason, ts FROM history WHERE memory_id = ? ORDER BY id",
-                                    (memory_id,)).fetchall()
+                                    (_plain_id(memory_id),)).fetchall()
             except OverflowError:   # beyond 64 bits: no memory can have this id
                 return []
         return [{"text": t, "reason": r, "ts": ts} for t, r, ts in await self._db(read)]
@@ -583,3 +665,95 @@ class MemoryStore:
             forgotten = conn.execute("SELECT COUNT(*) FROM memories WHERE status != 'active'").fetchone()[0]
             return {"active": sum(by_model.values()), "forgotten": forgotten, "by_model": by_model}
         return await self._db(read)
+
+
+class _Refused(Exception):
+    """One question of a reembed failed: some of its texts, or the embedder itself."""
+
+
+class _Move:
+    """One reembed, under the store's write lock."""
+
+    def __init__(self, store: MemoryStore, embedder: Embedder, batch: int, rows: list[tuple]):
+        self.store, self.chain, self.batch, self.rows = store, EmbedderChain([embedder]), batch, rows
+        self.stamp = embedder.model_id
+        self.others = [r for r in rows if r[2] != self.stamp]
+        self.own = [r for r in rows if r[2] == self.stamp]
+        self.sizes_before = {r[3] for r in self.own}
+        self.size: int | None = None      # what the embedder gives now; None until it answers
+        self.good: str | None = None      # a text it has answered
+        self.failures = 0                 # the questions in a row that failed
+        self.last: EmbeddingError | None = None
+        self.done: set[int] = set()
+        store._moving = (self.stamp, None)
+
+    async def run(self) -> int:
+        up = await self._move(self.others)
+        if up and self.own and self.size is None:   # not known yet: ask what size it gives now
+            up = await self._answers(self._draw(self.own))
+        if up:
+            await self._move([r for r in self.own if r[3] != self.size])
+        every = [r[0] for r in self.rows]
+        left = [r[0] for r in self.rows if r[0] not in self.done
+                and (r[2] != self.stamp or self.size not in (None, r[3]))]
+        unsure = [r[0] for r in self.own] if self.size is None else []
+        said = []
+        if left:
+            said.append(f"{len(left)} of {len(every)} memories were not moved to {self.stamp}: ids "
+                        f"{_ranges_of(left, every)}")
+        if unsure:   # an earlier run may have moved them, all or some
+            said.append(f"{len(unsure)} of {len(every)} memories are under {self.stamp} already, but it gave no "
+                        f"vector, so it is not known whether their size is right: ids {_ranges_of(unsure, every)}")
+        if said:
+            raise EmbeddingError(". ".join([*said, f"The last failure: {self.last}"])) from self.last
+        return len(self.done)
+
+    def _draw(self, rows: list[tuple]) -> list[str]:
+        """A few texts of these rows. At random: a run made again does not stop at the same ones."""
+        return random.sample([r[1] for r in rows], min(_SAMPLES, len(rows)))
+
+    async def _ask(self, texts: list[str]) -> list:
+        known = {self.stamp: self.size} if self.size is not None else None
+        try:
+            vectors, model_id, _ = await self.chain.embed_from(texts, DOCUMENT, known)
+        except EmbeddingError as e:
+            self.failures, self.last = self.failures + 1, e
+            raise _Refused() from e
+        if model_id != self.stamp:
+            raise EmbeddingError(f"the embedder was {self.stamp} and is now {model_id}: two spaces instead of one. "
+                                 f"{len(self.done)} memories had been moved")
+        self.failures, self.good, self.size = 0, texts[0], len(vectors[0])
+        self.store._moving = (self.stamp, (self.size, *sorted(self.sizes_before - {self.size})))
+        return vectors
+
+    async def _answers(self, texts: list[str]) -> bool:
+        """Whether the embedder answers one of these texts, asked one at a time."""
+        for text in texts:
+            try:
+                await self._ask([text])
+                return True
+            except _Refused:
+                pass
+        return False
+
+    async def _move(self, rows: list[tuple]) -> bool:
+        """Move these rows, all but the ones refused. False if the embedder answers nothing any more."""
+        waiting = [rows[i:i + self.batch] for i in range(0, len(rows), self.batch)][::-1]   # the next is the last
+        while waiting:
+            part = waiting.pop()
+            try:
+                vectors = await self._ask([r[1] for r in part])
+            except _Refused:
+                if len(part) > 1:           # one of them may be the one refused: ask for each half
+                    half = len(part) // 2
+                    waiting += [part[half:], part[:half]]
+                if self.failures >= _PATIENCE and waiting:   # these texts, or the embedder?
+                    tried = [self.good] if self.good is not None else self._draw(
+                        self.own + [r for p in waiting for r in p])
+                    if not await self._answers(tried):
+                        return False
+                continue
+            for row, v in zip(part, vectors):
+                await self.store._db(self.store._set_vector, row[0], self.stamp, _unit(v))
+                self.done.add(row[0])
+        return True

@@ -8,7 +8,7 @@ duplicates = [
     ["The staging database is reset every Monday night.", "The staging database is reset every Monday night!"],
 ]
 
-# The same fact in other words: should be MERGE (or UPDATE).
+# The same fact in other words: should be MERGE (an UPDATE would drop the new words).
 paraphrases = [
     ["The user prefers metric units in reports.", "Reports for this user should use kilometres and kilograms."],
     ["Deploys are frozen on Fridays after 6 pm.", "No releases go out late on a Friday."],

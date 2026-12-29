@@ -5,7 +5,7 @@ embedding model, and a wrong threshold fails silently: every new memory is added
 nothing goes red. So this measures, on pairs you choose:
 
 - duplicates: the same fact with trivial edits             -> should be UPDATE
-- paraphrases: the same fact in other words                -> should be MERGE (or UPDATE)
+- paraphrases: the same fact in other words                -> should be MERGE (an UPDATE would drop the new words)
 - unrelated: different facts                               -> should be ADD
 
 The merge threshold has to fall between the farthest paraphrase, or a duplicate that is farther still, and the
@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .embedders import DOCUMENT, Embedder, EmbedderChain, EmbeddingError
-from .store import _distances, _unit
+from .store import _UPDATE, _distances, _unit
 
 Pair = tuple[str, str]
 
@@ -79,6 +79,9 @@ class Calibration:
             lines.append("no update_distance to suggest: a duplicate is as far apart as another pair")
         if self.suggested_merge is not None:
             lines.append(f"suggested merge_distance:  {_digits(self.suggested_merge, *merge_range)}")
+            if self.suggested_update is None and self.suggested_merge <= _UPDATE:
+                lines.append("  with it, give the store an update_distance below it too: the default, "
+                             f"{_UPDATE}, is not")
         lines += [f"PROBLEM: {p}" for p in self.problems]
         lines.append("verdict: " + ("the model separates them" if self.discriminates and not self.problems
                                     else "do not trust these thresholds"))
@@ -142,7 +145,7 @@ async def calibrate(embedder: Embedder | EmbedderChain, *, paraphrases: list[Pai
     if dup_max is not None:
         if dup_max < update_limit:
             suggested_update = (dup_max + update_limit) / 2
-        elif dup_max >= unrel_min:   # past a paraphrase is allowed (it may be an update), past another fact is not
+        elif dup_max >= unrel_min:   # past a paraphrase there is no update to suggest; past another fact, a problem
             problems.append(f"duplicates reach {dup_max:.3f} but unrelated pairs start at {unrel_min:.3f}: "
                             "no update threshold separates them with this model")
     if update_distance is not None and merge_distance is not None and not (
@@ -154,7 +157,11 @@ async def calibrate(embedder: Embedder | EmbedderChain, *, paraphrases: list[Pai
     if update_distance is not None and dup_max is None:
         problems.append(f"update_distance {update_distance} cannot be checked: there are no duplicate pairs")
     elif update_distance is not None and not (dup_max < update_distance <= update_limit):
-        problems.append(f"update_distance {update_distance} is outside ({dup_max:.3f}, {update_limit:.3f}]")
+        if dup_max < update_limit:
+            problems.append(f"update_distance {update_distance} is outside ({dup_max:.3f}, {update_limit:.3f}]")
+        else:
+            problems.append(f"update_distance {update_distance}: no value fits. A duplicate is at {dup_max:.3f} and a "
+                            f"pair that is not one at {update_limit:.3f}: an update would drop its new words")
     return Calibration(model_id, distances, suggested_update, suggested_merge, problems)
 
 
@@ -171,6 +178,15 @@ def load_pairs(path: str) -> dict[str, list[Pair]]:
     return {g: [tuple(p) for p in pairs] for g, pairs in groups.items()}
 
 
+def _print(text: str, file) -> None:
+    """A character that the output cannot write is escaped. One closed by its reader (`| head`) changes nothing."""
+    encoding = getattr(file, "encoding", None) or "utf-8"
+    try:
+        print(text.encode(encoding, "backslashreplace").decode(encoding), file=file, flush=True)
+    except BrokenPipeError:   # what is left in the buffer goes nowhere, or Python fails again when it ends
+        os.dup2(os.open(os.devnull, os.O_WRONLY), file.fileno())
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check that an embedding model separates paraphrases from "
                                                  "unrelated texts, and suggest dedup thresholds.")
@@ -184,28 +200,31 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     key = os.environ.get(args.key_env, "").strip()
     if not key:
-        print(f"{args.key_env} is empty", file=sys.stderr)
+        _print(f"{args.key_env} is empty", sys.stderr)
         return EXIT_SETUP
     try:
         pairs = load_pairs(args.pairs)
         if not pairs["paraphrases"] or not pairs["unrelated"]:
             raise ValueError(f"{args.pairs} needs at least one paraphrases pair and one unrelated pair")
-    except (OSError, ValueError, TypeError) as e:   # tomllib.TOMLDecodeError is a ValueError
-        print(f"cannot use {args.pairs}: {e}", file=sys.stderr)
+    except (OSError, ValueError, TypeError, RecursionError) as e:   # tomllib.TOMLDecodeError is a ValueError
+        _print(f"cannot use {args.pairs}: {e}", sys.stderr)
         return EXIT_SETUP
     try:
         from .embedders import OpenAIEmbedder
         embedder = OpenAIEmbedder(args.model, api_key=key, base_url=args.base_url, dimensions=args.dimensions)
+    except ImportError as e:
+        _print(f"the openai SDK is missing ({e}): pip install -e \".[openai]\"", sys.stderr)
+        return EXIT_SETUP
+    except Exception as e:   # the SDK refuses what it was given, a malformed --base-url for one
+        _print(f"cannot set up the openai client: {type(e).__name__}: {e}", sys.stderr)
+        return EXIT_SETUP
+    try:
         result = asyncio.run(calibrate(embedder, **pairs, update_distance=args.update_distance,
                                        merge_distance=args.merge_distance))
-    except ImportError as e:
-        print(f"the openai SDK is missing ({e}): pip install -e \".[openai]\"", file=sys.stderr)
-        return EXIT_SETUP
     except (EmbeddingError, RuntimeError) as e:
-        print(f"could not measure: {e}", file=sys.stderr)
+        _print(f"could not measure: {e}", sys.stderr)
         return EXIT_FAILED
-    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"   # a character it cannot write is escaped
-    print(result.report().encode(encoding, "backslashreplace").decode(encoding))
+    _print(result.report(), sys.stdout)
     return EXIT_OK if result.discriminates and not result.problems else EXIT_NOT_SEPARATED
 
 

@@ -1,5 +1,58 @@
 # Changelog
 
+## 2.0.5 (2026-12-29)
+
+Fixes only: calls and return values stay as they were, and 2.0.4 and 2.0.5 read and write the same files.
+
+`reembed`:
+
+- One text that the embedder refused stopped the whole move, and every new run stopped at the same place. Now the
+  others are moved, and at the end an `EmbeddingError` says how many memories were left behind, and which. If the
+  embedder answers nothing any more, it stops after a few calls, and says which memories it could not check.
+- If the embedder changed its stamp halfway, the memories ended up in two spaces and `reembed` returned as if all was
+  well. Now it is an error.
+- It says that it takes one embedder when it is given an `EmbedderChain`.
+
+`remember` and `recall`:
+
+- When a `reembed`, or another write, changed the size of a stamp while a call was waiting for its vector, the call
+  could fail, or use the fallback, for a size that was no longer in the file. Now it asks again.
+- `recall` found nothing, without a word, when its query had a size that the stamp does not have in the file.
+- The distance between two texts could change in its last digits with the number of memories, and a text could be at a
+  distance just above 0 from itself. Both are fixed. A distance can differ from 2.0.4 by less than 0.000001.
+- A `recall` whose answer was ready failed when the use of its memories could not be counted (a read-only file, or
+  another program writing). Now the answer comes back, and that use is not counted.
+- With a reranker, a hit has the confidence and the stamp that the memory has when it comes back. `candidates=0` is
+  raised to `k`, as any other number below `k`; it was read as the default.
+- Integers and floats of numpy are accepted as ids and as confidence.
+- A relative path is fixed when the store is made: a change of working directory between a `close` and the next call
+  opened another file.
+
+Embedders:
+
+- An embedder that fails because a request of its own was cancelled counts as failed, and the chain goes on. A
+  cancellation by the caller always gets out, even if the embedder catches it. For this, on Python 3.11 and 3.12 an
+  embedder runs in a task of its own, and cannot reset a `ContextVar` with a token that it got from the caller.
+- An embedder that changes the list of texts it is given no longer changes what the next one is asked.
+- Complex numbers, and strings or booleans inside numpy arrays, are not a vector: the chain goes on. So for a
+  `memoryview`, for a reply of `OpenAIEmbedder` whose vector is a string or a mapping, and for an exception that cannot
+  be printed. A matrix from a chain of your own is refused.
+- `OpenAIEmbedder` logs a warning when the model named in the reply changes, and when the endpoint ignores
+  `dimensions`. The stamp stays the same.
+
+`calibrate`:
+
+- The command exits with 2 when the client cannot be made (a malformed `--base-url`) or the pairs file is nested too
+  deep. It exited with 1, the code for "the model does not separate them". A closed output (`| head`) no longer changes
+  the exit code.
+- It no longer prints a `RuntimeWarning` when it starts.
+- When no update threshold fits, it says so instead of showing an interval with its ends reversed. When the merge
+  threshold it suggests is not above the default `update_distance`, it says to pass a lower one too.
+
+README and docstrings: `confidence`, `min_confidence`, `reranker` and `candidates` are given by name; a paraphrase
+should be a merge, since an update drops its new words; what `recall` does with a memory moved while the reranker works; a merge
+that goes to the fallback's space; a call made while the store is closing.
+
 ## 2.0.4 (2026-12-27)
 
 Fixes only: calls and return values stay as they were. A file gets one more index the first time it is opened, and

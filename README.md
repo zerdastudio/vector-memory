@@ -89,7 +89,7 @@ git clone https://github.com/zerdastudio/vector-memory
 cd vector-memory
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest                    # 200 tests, offline (the live ones are skipped without keys)
+pytest                    # 288 tests, offline (the live ones are skipped without keys)
 python examples/demo.py   # the tour above
 ```
 
@@ -159,16 +159,16 @@ All methods are async; `async with MemoryStore(...)` opens and closes the store.
 
 | call | returns | raises |
 |---|---|---|
-| `remember(text, confidence=0.5)` | `Decision`: `op` (add, update, merge), `memory_id`, `text`, `model_id`, `distance`, `neighbor_id` | `ValueError` (empty text, confidence outside 0-1), `EmbeddingError` |
-| `recall(query, k=5, min_confidence=0.0, reranker=None, candidates=None)` | the `k` closest `Hit`s: `id`, `text`, `distance`, `confidence`, `model_id`, `score` (with a reranker) | `ValueError` (k below 1), `EmbeddingError` |
+| `remember(text, *, confidence=0.5)` | `Decision`: `op` (add, update, merge), `memory_id`, `text`, `model_id`, `distance`, `neighbor_id` | `ValueError` (empty text, confidence outside 0-1), `EmbeddingError` |
+| `recall(query, k=5, *, min_confidence=0.0, reranker=None, candidates=None)` | the `k` closest `Hit`s: `id`, `text`, `distance`, `confidence`, `model_id`, `score` (with a reranker) | `ValueError` (k below 1), `EmbeddingError` |
 | `forget(memory_id, reason="forgotten")` | `None` | `KeyError` (unknown id) |
 | `get(memory_id)` | a dict: `id`, `text`, `model_id`, `confidence`, `hits`, `status` | `KeyError` (unknown id) |
 | `history(memory_id)` | a list of dicts: `text`, `reason`, `ts`, oldest first (empty for an unknown id) | |
 | `stats()` | a dict: `active`, `forgotten`, `by_model` (memories per vector space) | |
-| `reembed(embedder, batch=64)` | how many memories changed | `ValueError` (batch), `EmbeddingError` |
+| `reembed(embedder, batch=64)` | how many memories changed | `ValueError` (batch, or a chain instead of one embedder), `EmbeddingError` (some memories could not be moved: it says which) |
 
 A call still at work when the store closes finishes or raises `StoreClosed`, even if another call has opened the
-store again; a call made after `close` opens it again. `recall` returns the best `k` it has, however far: filter on
+store again; a call made after `close`, even while that `close` has not finished, opens it again. `recall` returns the best `k` it has, however far: filter on
 `distance` (or on `score`, with a reranker) if a poor match should not count.
 
 ## Calibrating
@@ -180,7 +180,7 @@ three kinds of pairs you write from your own data:
 | pairs | example | should be |
 |---|---|---|
 | duplicates | the same sentence with a typo fixed | update |
-| paraphrases | the same fact in other words | merge (or update) |
+| paraphrases | the same fact in other words | merge |
 | unrelated | two different facts | add |
 
 The merge threshold must fall between the farthest paraphrase (or a duplicate that is farther still) and the
@@ -188,7 +188,8 @@ closest unrelated pair. If paraphrases and unrelated pairs overlap, no threshold
 refuses to calibrate if the primary embedder failed and a fallback answered, even one with the same stamp, since
 that could measure the wrong model.
 
-An update threshold you pass can only be checked against duplicates: without any, it is reported as a problem.
+An update threshold you pass can only be checked against duplicates: without any, it is reported as a problem. It
+has to stay below the paraphrases too: an update keeps the old text only, and the new words would be lost.
 
 The command line exits with 0 when the model separates the pairs (and the thresholds you pass fit), 1 when it
 does not, 2 when nothing was measured because of the setup (no key, no SDK, a missing or incomplete pairs file),
@@ -204,9 +205,14 @@ and 3 when the embedding calls failed.
 - A merge holds the write lock while the merger (usually an LLM call) runs: other writes wait. So does the second
   question to the embedders when another write has just given their stamp a different size. `close` waits
   for them too; a call still waiting for the store when it closes gets `StoreClosed`.
+- On Python 3.11 and 3.12 an embedder runs in a task of its own: it cannot reset a `ContextVar` with a token that it got
+  from the caller.
 - `recall` does not wait for `reembed`: during one, a store that uses the new embedder sees the memories already
   moved and misses the others, and one that still uses the old embedder sees only those not moved yet.
-  A `reembed` that fails halfway leaves two spaces; run it again.
+  A text that the embedder refuses does not stop the others: `reembed` moves them, then raises an `EmbeddingError`
+  that says which memories were left in the old space. Run it again.
+- If the primary goes down during a merge and a fallback embeds the merged text, that memory moves to the fallback's
+  space: the primary does not see it until you `reembed`.
 - A `remember` cancelled while its database write is running still completes that write: SQLite work runs on
   a thread, and a thread cannot be stopped halfway. The caller sees the cancellation; the memory is there, even
   if the store is closed right after.

@@ -6,9 +6,12 @@ mean nothing. So every vector this library produces carries the id of the model 
 """
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import hashlib
 import logging
 import math
+import sys
 import unicodedata
 from collections.abc import Mapping, Set
 from typing import Any, Protocol
@@ -43,6 +46,8 @@ class OpenAIEmbedder:
             from openai import AsyncOpenAI
             client = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=1)
         self._client = client
+        self._served: str | None = None     # the model named in the last reply that named one
+        self._odd_sizes: set[int] = set()   # sizes other than `dimensions` already warned about
 
     async def embed(self, texts: list[str], kind: str) -> list[list[float]]:
         extra = {"dimensions": self.dimensions} if self.dimensions else {}
@@ -52,7 +57,21 @@ class OpenAIEmbedder:
         if sorted(i for i in indexes if isinstance(i, int)) == list(range(len(data))):
             data.sort(key=lambda d: d.index)
         # otherwise keep the reply's order: some compatible endpoints (Gemini's) leave `index` empty
-        return [list(d.embedding) for d in data]
+        self._warn(getattr(reply, "model", None), [d.embedding for d in data])
+        return [d.embedding for d in data]    # as they came: the chain refuses what is not a list of numbers
+
+    def _warn(self, served, vectors) -> None:
+        """The stamp says what was asked for. When the reply says something else, the log does."""
+        if isinstance(served, str) and served:
+            if self._served not in (None, served):
+                log.warning("%s was answered by %s, and before by %s: if they are two models, their vectors cannot be "
+                            "compared, and they have the same stamp", self.model_id, served, self._served)
+            self._served = served
+        if self.dimensions:
+            for size in {len(v) for v in vectors if isinstance(v, (list, tuple))} - {self.dimensions} - self._odd_sizes:
+                self._odd_sizes.add(size)
+                log.warning("%s asked for %d dimensions and got %d: the endpoint ignores them, and the stamp does not "
+                            "say the real size", self.model_id, self.dimensions, size)
 
 
 _STOP = frozenset(
@@ -99,15 +118,28 @@ class HashingEmbedder:
 
 
 # They can be iterated too, but they are not lists: a set has no order, and a mapping gives its keys.
-_NOT_LISTS = (str, bytes, bytearray, Mapping, Set)
+_NOT_LISTS = (str, bytes, bytearray, memoryview, Mapping, Set)
+
+
+def _is_number(x) -> bool:
+    # float() takes "1.5" and True too, and drops the imaginary half of numpy's complex numbers
+    if isinstance(x, (np.generic, np.ndarray)):
+        return x.dtype.kind in "iuf"
+    return not isinstance(x, (str, bytes, bytearray, bool))
+
+
+def _said(e: BaseException) -> str:
+    try:
+        return str(e)
+    except Exception:   # an exception that cannot be printed is still only a failure of its embedder
+        return "(an error that cannot be printed)"
 
 
 def _checked(vector) -> list[float]:
-    # float() takes "1.5" and True too: a list of those is not a vector
     if isinstance(vector, _NOT_LISTS):
         raise EmbeddingError(f"a {type(vector).__name__} instead of a list of numbers")
     vector = list(vector)
-    if any(isinstance(x, (str, bytes, bytearray, bool, np.bool_)) for x in vector):
+    if not all(_is_number(x) for x in vector):
         raise EmbeddingError("a vector with values that are not numbers")
     values = [float(x) for x in vector]
     if not all(math.isfinite(x) for x in values):
@@ -120,6 +152,121 @@ def _checked(vector) -> list[float]:
     if norm == 0:
         raise EmbeddingError("an empty vector, or one of zeros (in float32)")
     return values
+
+
+# Up to Python 3.12 an `asyncio.TaskGroup` with a failed child leaves `cancelling()` one too high on the task it ran in
+_COUNT_IS_WRONG = sys.version_info < (3, 13)
+
+# What cancels a task as a part of its own work, and is no request to stop it
+_MACHINERY = ("asyncio.taskgroups", "asyncio.timeouts", "anyio.")
+
+
+class _Calling(asyncio.Task):
+    """The task of an embedder, that knows who cancels it. `stopped`: someone who wants it to end, not a TaskGroup or a
+    timeout at work inside it. `just_now`: in this turn of the loop, or in the one before."""
+    stopped = just_now = False
+
+    def cancel(self, msg=None):
+        if not sys._getframe(1).f_globals.get("__name__", "").startswith(_MACHINERY):
+            self.stopped = self.just_now = True
+            loop = self.get_loop()
+            loop.call_soon(loop.call_soon, self._later)
+        return super().cancel(msg)
+
+    def _later(self):
+        self.just_now = False
+
+    def pass_on(self):
+        """A cancellation of the caller's. At the end of `asyncio.run`, or when a service stops, every task is
+        cancelled at once, this one too: a second time would cut its cleanup."""
+        if not self.just_now:
+            super().cancel()
+
+
+def _from_anyio(e: asyncio.CancelledError) -> bool:
+    return bool(e.args) and str(e.args[0]).startswith(("Cancelled by cancel scope", "Cancelled via cancel scope"))
+
+
+async def _end_cancelled(cause: BaseException | None = None):
+    """Raise the caller's cancellation again, after someone took it. A scope of anyio knows its own by the message, and
+    sends it again at the next turn of the loop: it comes out here, or a new one does."""
+    await asyncio.sleep(0)
+    raise asyncio.CancelledError() from cause
+
+
+async def _in_scope(scope, work):
+    with scope:
+        return await work()   # if the scope is cancelled, nothing: the caller has its own CancelledError
+
+
+async def _reply_apart(embedder: Embedder, texts: list[str], kind: str):
+    """`_reply` where a TaskGroup inside the embedder can pass for a cancellation by the caller. The embedder runs in a
+    task apart, so a cancellation that arrives here is the caller's. It is passed on, if the task has not had it
+    already. A scope of anyio repeats its own until the task ends, and spares a shielded cleanup, as that of an HTTP
+    client: it cannot see a shield in another task, so the embedder has a scope of its own, and that one is cancelled.
+    What the embedder writes in context variables is there for the caller."""
+    async def ask():
+        return await embedder.embed(list(texts), kind)
+    before = asyncio.current_task().cancelling()
+    context = contextvars.copy_context()
+    anyio = sys.modules.get("anyio")   # never imported here: without it, no scope of its can be around the call
+    scope = anyio.CancelScope() if anyio else None
+    asking = _Calling(_in_scope(scope, ask) if scope else ask(), context=context)
+    cancelled = None
+    while not asking.done():
+        try:
+            await asyncio.wait({asking})
+        except asyncio.CancelledError as e:
+            if scope and _from_anyio(e):
+                scope.cancel()
+            else:
+                asking.pass_on()
+            cancelled = cancelled or e
+    for var, value in context.items():
+        if var.get(asking) is not value:   # `asking`: a default that no variable holds
+            var.set(value)
+    failure = None if asking.cancelled() else asking.exception()   # read, or asyncio reports it as never retrieved
+    if cancelled is not None:
+        raise cancelled from failure
+    if asyncio.current_task().cancelling() > before:   # asked, and not delivered yet
+        await _end_cancelled(failure)
+    if asking.cancelled():
+        if asking.stopped and asking.cancelling():   # the embedder cancelled its own task: that is the caller's
+            raise asyncio.CancelledError()
+        raise EmbeddingError("a request of its own was cancelled")
+    if failure is not None:
+        raise failure
+    return asking.result()
+
+
+async def _reply(embedder: Embedder, texts: list[str], kind: str):
+    """What one embedder answers. It gets a list of its own: one that changes it does not change what the next
+    embedder is asked, nor how many vectors are expected.
+
+    `cancelling()` counts the cancellations of this task. A new one is the caller's, and it goes on whatever the
+    embedder made of it. A CancelledError with none new is a request of the embedder's own: a failure like another.
+    Up to Python 3.12 that count cannot be trusted: see `_reply_apart`."""
+    if _COUNT_IS_WRONG:
+        return await _reply_apart(embedder, texts, kind)
+    task = asyncio.current_task()
+    if task.cancelling():   # one asked and not delivered yet is the caller's: it arrives here
+        await asyncio.sleep(0)
+    before = task.cancelling()
+    reply = failure = None
+    try:
+        reply = await embedder.embed(list(texts), kind)
+    except asyncio.CancelledError as e:
+        if task.cancelling() > before:
+            raise
+        failure = EmbeddingError("a request of its own was cancelled")
+        failure.__cause__ = e
+    except Exception as e:
+        failure = e
+    if task.cancelling() > before:
+        await _end_cancelled(failure)
+    if failure is not None:
+        raise failure
+    return reply
 
 
 class EmbedderChain:
@@ -152,7 +299,7 @@ class EmbedderChain:
         errors = []
         for position, embedder in enumerate(self.embedders):
             try:
-                reply = await embedder.embed(texts, kind)
+                reply = await _reply(embedder, texts, kind)
                 if isinstance(reply, _NOT_LISTS):
                     raise EmbeddingError(f"a {type(reply).__name__} instead of a list of vectors")
                 vectors = [_checked(v) for v in reply]
@@ -174,6 +321,6 @@ class EmbedderChain:
                                 embedder.model_id)
                 return vectors, embedder.model_id, position
             except Exception as e:
-                errors.append(f"{embedder.model_id}: {type(e).__name__}: {e}")
-                log.warning("embedder %s failed: %s", embedder.model_id, e)
+                errors.append(f"{embedder.model_id}: {type(e).__name__}: {_said(e)}")
+                log.warning("embedder %s failed: %s", embedder.model_id, _said(e))
         raise EmbeddingError("every embedder failed: " + "; ".join(errors))

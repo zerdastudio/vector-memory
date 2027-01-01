@@ -1,5 +1,53 @@
 # Changelog
 
+## 2.0.7 (2027-01-01)
+
+Fixes only: calls and return values stay as they were, and 2.0.6 and 2.0.7 read and write the same files. Three answers
+are stricter: `calibrate` can exit with 1 where it exited with 0, a reply with contradictory indexes is refused, and so is
+an embedder that keeps changing its `model_id` (for two models behind one name, make an `EmbedderChain` of two embedders).
+
+- `OpenAIEmbedder`: when only some of the vectors in a reply had an index, or the indexes were not 0, 1, 2..., the order
+  of the reply was kept even if the indexes contradicted it, and two texts could get each other's vector without a word.
+  Now a whole set of different indexes is followed, whatever number it starts from, and a reply whose indexes contradict
+  its order without giving a whole one is refused. So is one that leaves out more than one index, but not all of them.
+  With no indexes, or the same one everywhere, the order of the reply is kept as before. See below if you have used
+  `reembed`.
+- An embedder that changed its `model_id` while it was answering gave its vectors the stamp of the new model. Now it is
+  asked again, and if it changes again it counts as failed.
+- `calibrate`: a duplicate as far apart as a paraphrase, or farther, leaves no room for an update threshold. The report
+  said so, but the verdict was good and the command exited with 0, on purpose since 2.0.4. Now it is a problem, and the
+  exit code is 1. The report says up to which `update_distance` no words are lost: give one to `calibrate` too, and it is
+  accepted (it was refused). The duplicates that are farther go to the merger, if the store has one. With 0 there are no
+  updates at all.
+- `Calibration.report()` raised `TypeError` for an object made by hand with a merge threshold and no paraphrases.
+- A relative path that begins with `file:` was not fixed when the store was made: after a change of working directory
+  the store opened another file. Now the directory is the one where the store was made, whether SQLite reads such a name
+  as a URI or not. `store.path` gives the whole path of such a name only after the first attempt to open it.
+- `reembed`, when almost all the texts were refused, could stop before it tried one that the embedder takes, and did
+  not say so. Now it tries the shortest ones too before it stops, and the error says how many it did not try one by one.
+- Two stores on the same file: a `recall` could find nothing, instead of raising, if the other store moved the last
+  memory of that size between two reads; and a `reembed` ended without an error when the other store had put a memory
+  back in the old space. Now the two reads are one, and the memory is moved again. One store per file is still the rule.
+- Packaging: the license is written in the form that setuptools asks for (`license = "MIT"`), because it supports the old
+  one only until 18 February 2027. Building from source takes setuptools 77.0.3 or later, which pip gets by itself.
+
+**Can my store have swapped vectors?** Only if you ran `reembed` through an endpoint that does not answer in the order of
+the texts, and leaves out some indexes or numbers them in its own way. `remember` sends one text at a time, OpenAI's own
+API numbers them all, and Gemini's, which leaves out the first, answered in order when it was checked, on 14 November 2026
+and on 1 January 2027. (An embedder of your own that changes `model_id` while it answers can have left wrong vectors with
+`remember` too.)
+
+- To check: ask `recall(text, k=1)` for the text of some memories. Each should find itself, at a distance near 0.
+  This is a hint, not a proof: two memories with the same vector can answer for each other, and a model that embeds
+  questions and documents differently gives other distances. To be sure, embed the text alone, as a document, with the
+  same model and dimensions, and compare the result with the vector in the file.
+- To repair: close every store on the file, copy it, and let nothing else write to it until the end. Then `reembed` with
+  another real model, with a name that `stats()` does not show yet, and when that has ended without an error `reembed`
+  with yours, both with `batch=1`. Both are needed: a memory that already has the stamp is not asked for again. So each
+  has to return the number of your active memories, and leave them all under one stamp (`stats()` tells both). If not,
+  go back to the copy.
+- Memories that were merged, or kept apart, because of a wrong vector stay as they are.
+
 ## 2.0.6 (2026-12-29)
 
 Fixes only: calls and return values stay as they were, and 2.0.5 and 2.0.6 read and write the same files.

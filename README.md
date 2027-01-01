@@ -89,7 +89,7 @@ git clone https://github.com/zerdastudio/vector-memory
 cd vector-memory
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest                    # 380 tests, offline (the live ones are skipped without keys)
+pytest                    # 426 tests, offline (the live ones are skipped)
 python examples/demo.py   # the tour above
 ```
 
@@ -139,6 +139,8 @@ the store uses `update_distance=0.15` and `merge_distance=0.30`: a starting poin
    sizes, because a `reembed` is running or stopped halfway, a query may have either: it finds the memories of its
    own size. A new memory has to have the most common one, or the new one while this store is doing the `reembed`.
    In a chain with a fallback, a query asks for the most common size first too, and goes where a new memory goes.
+   An embedder whose `model_id` changes while it is answering is asked once more, and if it changes again it has
+   failed: nobody could say which model made the vectors.
 2. **Find the nearest** active memory **in the same space**, that is the same stamp and the same size. Vectors
    from different models are never compared: the numbers would look fine and mean nothing.
 3. **Decide**, under one lock so two copies of a fact arriving together cannot both be added:
@@ -187,15 +189,19 @@ three kinds of pairs you write from your own data:
 | paraphrases | the same fact in other words | merge |
 | unrelated | two different facts | add |
 
-The merge threshold must fall between the farthest paraphrase (or a duplicate that is farther still) and the
-closest unrelated pair. If paraphrases and unrelated pairs overlap, no threshold works with that model. It also
-refuses to calibrate if the primary embedder failed and a fallback answered, even one with the same stamp, since
-that could measure the wrong model.
+The update threshold must fall between the farthest duplicate and the closest paraphrase (or unrelated pair): if there
+is no room, that is reported as a problem, unless you pass one that stays below the paraphrases: no words are lost, and
+the farther duplicates go to the merger, if the store has one. The merge threshold must fall between the farthest
+paraphrase (or a duplicate that is farther still) and the closest unrelated pair. If paraphrases and unrelated pairs
+overlap, no threshold works with that model. It also refuses to calibrate if the primary embedder failed and a fallback
+answered, even one with the same stamp, since that could measure the wrong model.
 
 An update threshold you pass can only be checked against duplicates: without any, it is reported as a problem. It
 has to stay below the paraphrases too: an update keeps the old text only, and the new words would be lost. When there
 is no `update_distance` to suggest and the default would take one of your paraphrases for a duplicate, the report says
-up to where to set it: pass that to the store with the merge threshold.
+up to where to set it: pass that to the store with the merge threshold. With an update threshold of 0 the store never
+updates: a fact told twice goes to the merger, or is added again without one. If that is what you want, pass 0 to
+`calibrate` too: there is no update threshold to check then.
 
 `calibrate` sends all its texts to the embedder in one call, and the store sends one text at a time. With a model that
 gives a text another vector when other texts are beside it, the distances in the store can differ from the measured
@@ -212,6 +218,9 @@ and 3 when the embedding calls failed.
 - One `MemoryStore` per database file, in one process: what keeps two copies of a fact from both being added is a
   lock inside the store, and two stores on the same file can add both. One event loop at a time per store: when an
   `asyncio.run` has ended, the same store works in the next one, but two loops cannot share it at once.
+  If you open a second store on the file all the same, and it runs a `reembed` that changes the size of the vectors, a
+  `recall` made at that moment through a chain with a fallback can miss some memories, or find none. Nothing is lost:
+  they are in the other space, and a later question finds them if the embedder of that space answers it.
 - A merge holds the write lock while the merger (usually an LLM call) runs: other writes wait. So does the second
   question to the embedders when another write has just given their stamp a different size. `close` waits
   for them too; a call still waiting for the store when it closes gets `StoreClosed`.
@@ -224,18 +233,29 @@ and 3 when the embedding calls failed.
   answers in place of the new embedder, the memories already moved are not found until a `reembed` ends. With one
   embedder, or with the fallbacks down, they are.
   A text that the embedder refuses does not stop the others: `reembed` moves them, then raises an `EmbeddingError`
-  that says which memories were left in the old space. Run it again.
+  that says which memories were left in the old space. Run it again. When almost every text is refused, `reembed`
+  cannot tell that from an embedder that is down: it tries a few more, the shortest ones first, then stops, and the
+  error says how many were not tried one by one.
 - If the primary goes down during a merge and a fallback embeds the merged text, that memory moves to the fallback's
   space: the primary does not see it until you `reembed`.
 - A `remember` cancelled while its database write is running still completes that write: SQLite work runs on
   a thread, and a thread cannot be stopped halfway. The caller sees the cancellation; the memory is there, even
   if the store is closed right after.
 - The test suite runs offline: in CI the OpenAI and Cohere clients run against stand-in clients. The live
-  check is `tests/test_live.py`, skipped without keys: on 14 November 2026 it passed against the OpenAI
+  check is `tests/test_live.py`, skipped unless you set `LIVE_TESTS=1` and the keys: on 14 November 2026 it passed against the OpenAI
   embeddings API (`text-embedding-3-large`), Gemini embeddings through Gemini's OpenAI-compatible endpoint
   (`gemini-embedding-2`), both native and at 256 dimensions, and Cohere rerank (`rerank-v3.5`). The Gemini run
   found that its endpoint leaves some of the order indexes of a batch empty; 2.0.1 keeps the reply's order then,
-  and the check that this order is the order of the texts ran on Gemini.
+  and the check that this order is the order of the texts ran on Gemini. Since 2.0.7 a whole set of different indexes is
+  followed. Without one, the order of the reply is kept only if no index is there, or they are all the same, or if one
+  alone is empty and the others agree with that order, counting from 0: otherwise the reply is refused, and `reembed`
+  asks for fewer texts at a time. On 1 January 2027, in batches of 2, 8 and 64 texts, Gemini's endpoint left out only the
+  first index, the 0, and 2.0.7 passed the live tests on it (only on Gemini: OpenAI and Cohere were not run again). An
+  endpoint that changes the order and gives no index at all or always the same, or that counts from 1, puts the last text
+  first and leaves only that index empty, could still get past this, and nothing would show it: `reembed` would write
+  vectors next to the wrong texts, and `calibrate` would suggest wrong thresholds. If you do not know how yours numbers a
+  batch, use `reembed(..., batch=1)`, which never depends on the indexes, and run the order check in
+  `tests/test_live.py` before you trust `calibrate`.
 
 ## Part of a larger system
 

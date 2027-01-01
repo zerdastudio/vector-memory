@@ -1186,11 +1186,13 @@ def test_the_suggested_update_distance_stays_below_the_unrelated_pairs():
     assert run(calibrate(embedder, **groups)).suggested_update < 0.1
 
 
-def test_a_duplicate_farther_than_a_paraphrase_is_allowed_but_not_farther_than_another_fact():
+def test_a_duplicate_farther_than_a_paraphrase_is_a_problem_and_so_is_one_farther_than_another_fact():
     embedder, groups = by_distance(duplicates=[0.2], paraphrases=[0.1, 0.3], unrelated=[0.8])
     result = run(calibrate(embedder, **groups))
-    assert result.problems == [] and result.suggested_update is None
-    assert "no update_distance to suggest" in result.report() and "the model separates them" in result.report()
+    [problem] = result.problems
+    assert "duplicates reach 0.200 but paraphrases start at 0.100: no update threshold" in problem
+    assert result.suggested_update is None
+    assert "no update_distance to suggest" in result.report() and "do not trust these" in result.report()
     embedder, groups = by_distance(duplicates=[0.9], paraphrases=[0.1, 0.3], unrelated=[0.8])
     result = run(calibrate(embedder, **groups, merge_distance=0.5))
     assert len(result.problems) == 1 and "no update threshold" in result.problems[0]   # and not one more for the merge
@@ -1200,7 +1202,7 @@ def test_a_duplicate_farther_than_a_paraphrase_is_allowed_but_not_farther_than_a
 def test_the_merge_threshold_leaves_every_duplicate_below_it(tmp_path):
     embedder, groups = by_distance(duplicates=[0.7], paraphrases=[0.1], unrelated=[0.8])
     result = run(calibrate(embedder, **groups))
-    assert result.problems == [] and 0.7 < result.suggested_merge < 0.8
+    assert "no update threshold" in result.problems[0] and 0.7 < result.suggested_merge < 0.8
 
     async def go(merge_distance):
         async with store(tmp_path, embedder, update_distance=0.05, merge_distance=merge_distance, merger=merger) as s:
@@ -1208,7 +1210,7 @@ def test_the_merge_threshold_leaves_every_duplicate_below_it(tmp_path):
             await s.remember("0")
             return (await s.remember("duplicates 0.7")).op
     assert run(go(result.suggested_merge)) == MERGE
-    [problem] = run(calibrate(embedder, **groups, merge_distance=0.45)).problems
+    problem = run(calibrate(embedder, **groups, merge_distance=0.45)).problems[-1]
     assert problem == "merge_distance 0.45 is outside (0.700, 0.800]"
 
 

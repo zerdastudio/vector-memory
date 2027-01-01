@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import functools
 import logging
 import math
 import os
@@ -10,7 +11,9 @@ import random
 import sqlite3
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Awaitable, Callable, Protocol
+from urllib.parse import parse_qs, unquote
 
 import numpy as np
 
@@ -52,7 +55,8 @@ Merger = Callable[[str, str], Awaitable[str]]
 _UPDATE = 0.15   # the default update_distance; `calibrate` says when a threshold it suggests does not go with it
 _ASKS = 4       # how many times a call asks for its vector, at most, if the sizes in the file change while it waits
 _PATIENCE = 3   # calls in a row that a reembed sees fail before it checks that the embedder answers at all
-_SAMPLES = 8    # texts it checks that with, drawn at random, when none has been answered yet
+_SAMPLES = 8    # texts it checks that with, when none has been answered yet: the shortest ones, and some at random
+_AGAIN = 3      # how many times a reembed moves a memory that another store has put back in an old space, at most
 
 
 class StoreClosed(RuntimeError):
@@ -67,13 +71,46 @@ def _fraction(name: str, value) -> float:
     return float(value)
 
 
+@functools.cache
+def _reads_uris() -> bool:
+    """Whether SQLite is built to read a name that begins with "file:" as a URI (Debian's is), or as the name of a file
+    like any other. The question opens nothing and makes nothing: the name is too long for a file, and there is no
+    such vfs."""
+    try:
+        sqlite3.connect(f"file:{'x' * 9999}?vfs=no-such-vfs").close()
+    except sqlite3.Error as e:
+        return "vfs" in str(e)
+    return False
+
+
 def _fixed(path) -> str:
-    """The path of the file, whatever the working directory is later. Memory and a temporary file have no path. A
-    name that begins with "file:" stays as it is too: SQLite may be built to read it as a URI."""
+    """The path of the file, whatever the working directory is later. Memory and a temporary file have no path. A name
+    that begins with "file:" has to wait for `_fixed_file`."""
     name = os.fsdecode(path)
-    if name in ("", ":memory:") or name.startswith("file:") or os.path.isabs(name):
+    if name.startswith("file:") or name in ("", ":memory:") or os.path.isabs(name):
         return name
     return os.path.join(os.getcwd(), name)
+
+
+def _there(folder: str, name: str) -> str:
+    if not folder:   # the directory of today would be another one, and may have a file with this name
+        raise FileNotFoundError(f"the working directory was gone when the store was made, and {name!r} depends on it")
+    return folder
+
+
+def _fixed_file(name: str, folder: str) -> str:
+    """The same for a name that begins with "file:", in the working directory that there was. It asks SQLite, so it runs
+    on the database thread."""
+    if not _reads_uris():
+        return os.path.join(_there(folder, name), name)
+    end = min((i for i in (name.find("?"), name.find("#")) if i >= 0), default=len(name))
+    file, rest = name[len("file:"):end], name[end:]
+    asked = parse_qs(rest.partition("#")[0][1:])
+    plain = unquote(file).partition("\0")[0]   # where the name ends for SQLite
+    if (plain in ("", ":memory:") or plain.startswith("/") or os.path.splitdrive(plain)[0]
+            or asked.get("mode", [""])[-1] == "memory" or asked.get("vfs", [""])[-1] == "memdb"):   # the last one counts
+        return name
+    return f"{Path(_there(folder, name)).as_uri().rstrip('/')}/{file}{rest}"
 
 
 def _plain_id(memory_id):
@@ -167,6 +204,13 @@ class MemoryStore:
         if not 0 <= update_distance < merge_distance <= 2:
             raise ValueError("need 0 <= update_distance < merge_distance <= 2")
         self.path = _fixed(path)   # a later change of working directory must not open another file
+        # for a name that begins with "file:", until the first opening fixes it; empty: there was none
+        self._folder = None
+        if self.path.startswith("file:"):
+            try:
+                self._folder = os.getcwd()
+            except OSError:   # deleted: a whole path and a memory do not need it
+                self._folder = ""
         self.chain = embedder if isinstance(embedder, EmbedderChain) else EmbedderChain([embedder])
         self.update_distance = update_distance
         self.merge_distance = merge_distance
@@ -215,6 +259,8 @@ class MemoryStore:
             raise StoreClosed("the store was closed while this call was waiting") from failure
 
     def _connect(self) -> sqlite3.Connection:
+        if self._folder is not None:
+            self.path, self._folder = _fixed_file(self.path, self._folder), None
         conn = sqlite3.connect(self.path)
         try:
             conn.executescript(_SCHEMA)
@@ -512,7 +558,8 @@ class MemoryStore:
 
         A text that the embedder refuses does not stop the others: they are moved, and at the end an EmbeddingError
         says which memories were left behind. When the embedder answers nothing any more it stops early, with the same
-        error. The memories done so far are in the new space and the rest in the old ones: run it again.
+        error, which says how many texts it has not tried one by one. The memories done so far are in the new space and
+        the rest in the old ones: run it again.
         """
         if not isinstance(batch, int) or isinstance(batch, bool) or batch < 1:
             raise ValueError(f"batch must be an integer >= 1, not {batch!r}")
@@ -578,12 +625,21 @@ class MemoryStore:
                 refused, position = e, None   # an answer of the question before may still be good
             self._still_open(conn)
 
-            def search(conn):   # one job: the sizes cannot change between the check and the search
-                now = self._sizes_now(conn, reading=True)
-                fits = vector is not None and _fits(now, model_id, len(vector))
-                if not fits or (left and refused is None and self._overtaken(known, now, position)):
-                    return now, None
-                return now, self._search(conn, vector, model_id, pool_size, min_confidence, reranker is None)
+            def search(conn):
+                # one job and one transaction: the check and the search see the same file, whatever another store
+                # writes meanwhile
+                conn.execute("BEGIN")
+                try:
+                    now = self._sizes_now(conn, reading=True)
+                    fits = vector is not None and _fits(now, model_id, len(vector))
+                    if not fits or (left and refused is None and self._overtaken(known, now, position)):
+                        return now, None
+                    found = self._search(conn, vector, model_id, pool_size, min_confidence)
+                finally:
+                    conn.rollback()   # it has only read
+                if reranker is None:
+                    self._count_hits(conn, found[0])
+                return now, found
             now, found = await self._db(search)
             if found is not None:
                 break
@@ -619,8 +675,8 @@ class MemoryStore:
             hits = await self._db(self._still_there, hits, vector, k)
         return hits
 
-    def _search(self, conn, vector, model_id, n, min_confidence, count) -> tuple[list[Hit], dict[str, int]]:
-        """The closest `n` memories (their use counted, if they are the answer), and what is in other spaces."""
+    def _search(self, conn, vector, model_id, n, min_confidence) -> tuple[list[Hit], dict[str, int]]:
+        """The closest `n` memories, and what is in other spaces."""
         others = self._other_spaces(conn, model_id, vector.shape[0])
         rows, matrix = self._space(conn, model_id, vector.shape[0])
         if matrix is None:
@@ -634,8 +690,6 @@ class MemoryStore:
                 hits.append(Hit(mid, text, float(distances[i]), confidence, model_id))
             if len(hits) == n:
                 break
-        if count:
-            self._count_hits(conn, hits)
         return hits, others
 
     def _still_there(self, conn, hits: list[Hit], vector: np.ndarray, k: int) -> list[Hit]:
@@ -715,6 +769,8 @@ class _Move:
         self.failures = 0                 # the questions in a row that failed
         self.last: EmbeddingError | None = None
         self.done: set[int] = set()
+        self.skipped: set[int] = set()    # done as far as we can: the file itself did not take the vector
+        self.refused: set[str] = set()    # the texts refused when they were asked alone
         store._moving = (self.stamp, None)
 
     async def run(self) -> int:
@@ -722,12 +778,20 @@ class _Move:
         if up and self.own and self.size is None:   # not known yet: ask what size it gives now
             up = await self._answers(self._draw(self.own))
         if up:
-            await self._move([r for r in self.own if r[3] != self.size])
-        mine = {r[0] for r in self.rows}   # as they are now: another store may have forgotten one, or moved it
-        rows = [r for r in await self.store._db(self.store._active) if r[0] in mine]
+            up = await self._move([r for r in self.own if r[3] != self.size])
+        rows, left = await self._now()
+        for _ in range(_AGAIN):   # a merge in another store may have put back a memory that was done
+            back = [r for r in left if r[0] in self.done]
+            if not up or not back:
+                break
+            self.done -= {r[0] for r in back}
+            up = await self._move(back)
+            rows, left = await self._now()
+        self.done -= {r[0] for r in left}
         every = [r[0] for r in rows]
-        left = [r[0] for r in rows if r[0] not in self.done
-                and (r[2] != self.stamp or self.size not in (None, r[3]))]
+        wrong = left if self.size is not None else left + [r for r in rows if r[2] == self.stamp]
+        untried = [] if up else [r for r in wrong if r[1] not in self.refused]
+        left = [r[0] for r in left]
         unsure = [r[0] for r in rows if r[2] == self.stamp] if self.size is None else []
         said = []
         if left:
@@ -736,13 +800,28 @@ class _Move:
         if unsure:   # an earlier run may have moved them, all or some
             said.append(f"{len(unsure)} of {len(every)} memories are under {self.stamp} already, but it gave no "
                         f"vector, so it is not known whether their size is right: ids {_ranges_of(unsure, every)}")
+        if untried:
+            said.append(f"It stopped because the embedder answered none of the last {self.failures} questions: "
+                        f"{len(untried)} of these texts were not tried one by one, and it may take some of them")
         if said:
-            raise EmbeddingError(". ".join([*said, f"The last failure: {self.last}"])) from self.last
+            why = self.last or "none: another store on this file keeps putting them back"
+            raise EmbeddingError(". ".join([*said, f"The last failure: {why}"])) from self.last
         return len(self.done)
 
+    async def _now(self) -> tuple[list[tuple], list[tuple]]:
+        """The memories of this reembed as they are now (another store may have forgotten one, or moved it), and those
+        that are not in the new space."""
+        mine = {r[0] for r in self.rows}
+        rows = [r for r in await self.store._db(self.store._active) if r[0] in mine]
+        return rows, [r for r in rows if r[0] not in self.skipped
+                      and (r[2] != self.stamp or self.size not in (None, r[3]))]
+
     def _draw(self, rows: list[tuple]) -> list[str]:
-        """A few texts of these rows. At random: a run made again does not stop at the same ones."""
-        return random.sample([r[1] for r in rows], min(_SAMPLES, len(rows)))
+        """A few texts of these rows. Half are the shortest: a text is most often refused because it is too long. The
+        others at random: a run made again does not stop at the same ones."""
+        texts = sorted(dict.fromkeys(r[1] for r in rows), key=len)
+        short, others = texts[:_SAMPLES // 2], texts[_SAMPLES // 2:]
+        return short + random.sample(others, min(_SAMPLES - len(short), len(others)))
 
     async def _ask(self, texts: list[str]) -> list:
         known = {self.stamp: self.size} if self.size is not None else None
@@ -750,6 +829,8 @@ class _Move:
             vectors, model_id, _ = await self.chain.embed_from(texts, DOCUMENT, known)
         except EmbeddingError as e:
             self.failures, self.last = self.failures + 1, e
+            if len(texts) == 1:
+                self.refused.add(texts[0])
             raise _Refused() from e
         if model_id != self.stamp:
             raise EmbeddingError(f"the embedder was {self.stamp} and is now {model_id}: two spaces instead of one. "
@@ -789,6 +870,8 @@ class _Move:
                 now = await self.store._db(self.store._set_vector, row[0], row[1], self.stamp, _unit(v))
                 if now is None or (now[1] == row[1] and now[4] == "active"):   # written, or a trigger skipped it
                     self.done.add(row[0])
+                    if now is not None:
+                        self.skipped.add(row[0])
                 elif now[4] == "active" and now[2:4] != (self.stamp, self.size):
                     waiting.append([now])   # another text: ask again, for the one it has now
         return True

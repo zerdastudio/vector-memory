@@ -29,9 +29,38 @@ class EmbeddingError(Exception):
 
 
 class Embedder(Protocol):
-    model_id: str   # names the vector space: model and dimensions
+    # Names the vector space: model and dimensions. If it changes while `embed` is working, nobody can say which of the
+    # two made the vectors: the chain asks again, once, and then counts the embedder as failed.
+    model_id: str
 
     async def embed(self, texts: list[str], kind: str) -> list[list[float]]: ...
+
+
+def _in_order(data: list) -> list:
+    """The rows of a reply in the order of the texts. A vector next to the wrong text is an error that nothing shows
+    later, so indexes that contradict the order of the reply, and do not give a whole one, are refused. An empty place
+    is never guessed: 1, 2 and an empty one are "b, c, a" for who counts from 0, and "a, b, c" for who counts from 1."""
+    indexes = [_index(d) for d in data]
+    given = [i for i in indexes if i is not None]
+    if len(set(given)) == len(data):
+        return [d for _, d in sorted(zip(indexes, data), key=lambda pair: pair[0])]
+    if len(set(given)) < 2 and len(given) in (0, len(data)):
+        return data   # no index, or the same one everywhere: they say nothing, and the order of the reply is all there is
+    if len(given) == len(data) - 1 and all(i in (None, n) for n, i in enumerate(indexes)):
+        # one is empty, and the others agree with the order of the reply: counting
+        # from 0 there is one order only. Two empty ones could have changed places
+        return data
+    raise EmbeddingError(f"the indexes of the reply do not say which text each vector is for: {indexes!r:.80}")
+
+
+def _index(row) -> int | None:
+    index = getattr(row, "index", None)
+    try:
+        whole = int(index)   # exact: a long integer would lose its last digits as a float
+        fits = whole >= 0 and not isinstance(index, bool) and (isinstance(index, str) or whole == index)
+        return whole if fits else None
+    except (TypeError, ValueError, OverflowError):   # empty, or not a number
+        return None
 
 
 class OpenAIEmbedder:
@@ -52,11 +81,7 @@ class OpenAIEmbedder:
     async def embed(self, texts: list[str], kind: str) -> list[list[float]]:
         extra = {"dimensions": self.dimensions} if self.dimensions else {}
         reply = await self._client.embeddings.create(model=self.model, input=texts, **extra)
-        data = list(reply.data)
-        indexes = [getattr(d, "index", None) for d in data]
-        if sorted(i for i in indexes if isinstance(i, int)) == list(range(len(data))):
-            data.sort(key=lambda d: d.index)
-        # otherwise keep the reply's order: some compatible endpoints (Gemini's) leave `index` empty
+        data = _in_order(list(reply.data))
         self._warn(getattr(reply, "model", None), [d.embedding for d in data])
         return [d.embedding for d in data]    # as they came: the chain refuses what is not a list of numbers
 
@@ -299,7 +324,8 @@ class EmbedderChain:
     not a list of finite numbers with some length to it counts as a failure, and the next embedder is tried: a
     broken answer would end up stored next to text it does not describe. So does a reply whose size differs from the
     size `known` for its stamp (a store passes the sizes it already holds): two sizes under one stamp cannot be
-    compared. A tuple in `known` allows more than one size.
+    compared. A tuple in `known` allows more than one size. An embedder whose `model_id` changed while it was answering
+    is asked once more, and if it changes again it has failed: the stamp would not say which model made the vectors.
     """
 
     def __init__(self, embedders: list[Embedder]):
@@ -322,7 +348,17 @@ class EmbedderChain:
         errors = []
         for position, embedder in enumerate(self.embedders):
             try:
+                try:
+                    stamp = embedder.model_id
+                except Exception:   # some know it only when they have answered
+                    stamp = None
                 reply = await _reply(embedder, texts, kind)
+                if stamp is not None and embedder.model_id != stamp:   # a first name is not a change
+                    stamp = embedder.model_id
+                    reply = await _reply(embedder, texts, kind)
+                    if embedder.model_id != stamp:
+                        raise EmbeddingError(f"its model_id changed twice while it was answering, the last time from "
+                                             f"{stamp} to {embedder.model_id}")
                 if isinstance(reply, _NOT_LISTS):
                     raise EmbeddingError(f"a {type(reply).__name__} instead of a list of vectors")
                 vectors = [_checked(v) for v in reply]

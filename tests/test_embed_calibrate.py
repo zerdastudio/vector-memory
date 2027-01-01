@@ -80,7 +80,7 @@ def test_openai_embedder_with_a_stand_in_client():
     assert "dimensions" not in seen and plain.model_id == "m@native"
 
 
-@pytest.mark.parametrize("indexes", [[None, None, None], [0, None, 2], [0, 0, 1], [1, 1, 0]])
+@pytest.mark.parametrize("indexes", [[None, None, None], [0, None, 2], [None, 1, 2], [0, 0, 0]])
 def test_an_endpoint_without_usable_indexes_keeps_the_reply_order(indexes):
     # Gemini's OpenAI-compatible endpoint answers a batch with `index` left empty (found by tests/test_live.py)
     async def create(**kw):

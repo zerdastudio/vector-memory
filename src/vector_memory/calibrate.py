@@ -10,8 +10,10 @@ nothing goes red. So this measures, on pairs you choose:
 
 The merge threshold has to fall between the farthest paraphrase, or a duplicate that is farther still, and the
 closest unrelated pair. If paraphrases and unrelated pairs overlap, no threshold can work with this model, and the
-report says so. An update threshold you
-give can only be checked against duplicates: without any, the report says that too, as a problem.
+report says so. The update threshold has to fall between the farthest duplicate and the closest paraphrase: if there
+is no room, that is a problem too, unless you give one that stays below the paraphrases: the farther duplicates go to the
+merger then. It can only be checked against duplicates: without any, the report says that too, as a problem, but for 0,
+which means no updates at all.
 
     python -m vector_memory.calibrate examples/pairs.toml --model text-embedding-3-small
 
@@ -80,7 +82,7 @@ class Calibration:
         if self.suggested_merge is not None:
             lines.append(f"suggested merge_distance:  {_digits(self.suggested_merge, *merge_range)}")
             closest = self.worst("paraphrases", min)   # always below the merge threshold
-            if self.suggested_update is None and closest < _UPDATE:
+            if self.suggested_update is None and closest is not None and closest < _UPDATE:
                 lines.append("  with it, give the store an update_distance below it too, of "
                              f"{_digits(closest, -math.inf, closest)} or less: with the default, {_UPDATE}, an update")
                 lines.append("  would take the closest paraphrase for a duplicate, and not keep its new words")
@@ -151,21 +153,29 @@ async def calibrate(embedder: Embedder | EmbedderChain, *, paraphrases: list[Pai
     if dup_max is not None:
         if dup_max < update_limit:
             suggested_update = (dup_max + update_limit) / 2
-        elif dup_max >= unrel_min:   # past a paraphrase there is no update to suggest; past another fact, a problem
+        elif dup_max >= unrel_min:
             problems.append(f"duplicates reach {dup_max:.3f} but unrelated pairs start at {unrel_min:.3f}: "
                             "no update threshold separates them with this model")
+        elif update_distance is None:   # the one given is reported below
+            advice = "" if suggested_merge is None else (
+                f". One of {_digits(update_limit, -math.inf, update_limit)} or less loses no words, and leaves the farther "
+                "duplicates to the merger, if the store has one: if that is what you want, give it here and to the store")
+            problems.append(f"duplicates reach {dup_max:.3f} but paraphrases start at {update_limit:.3f}: "
+                            f"no update threshold separates them with this model{advice}")
     if update_distance is not None and merge_distance is not None and not (
             0 <= update_distance < merge_distance <= 2):
         problems.append(f"update_distance {update_distance} and merge_distance {merge_distance}: the store needs "
                         "0 <= update < merge <= 2")
     if merge_distance is not None and not (merge_low < merge_distance <= unrel_min):
         problems.append(f"merge_distance {merge_distance} is outside ({merge_low:.3f}, {unrel_min:.3f}]")
-    if update_distance is not None and dup_max is None:
+    if update_distance == 0:
+        pass   # no updates at all: there is nothing to check, and no text can be lost
+    elif update_distance is not None and dup_max is None:
         problems.append(f"update_distance {update_distance} cannot be checked: there are no duplicate pairs")
     elif update_distance is not None and not (dup_max < update_distance <= update_limit):
         if dup_max < update_limit:
             problems.append(f"update_distance {update_distance} is outside ({dup_max:.3f}, {update_limit:.3f}]")
-        else:
+        elif not 0 <= update_distance <= update_limit:   # below the closest paraphrase no words can be lost
             problems.append(f"update_distance {update_distance}: no value fits. A duplicate is at {dup_max:.3f} and a "
                             f"pair that is not one at {update_limit:.3f}: an update would drop its new words")
     return Calibration(model_id, distances, suggested_update, suggested_merge, problems)

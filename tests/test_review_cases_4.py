@@ -408,7 +408,7 @@ def test_calibrate_says_when_the_default_update_would_drop_a_paraphrase(tmp_path
     embedder, groups = by_distance(duplicates=duplicates, paraphrases=[closest, 0.2], unrelated=[0.8])
     result = run(calibrate(embedder, **groups))
     found = re.search(r"update_distance below it too, of (\S+) or less: with the default", result.report())
-    assert bool(found) == said and not result.problems
+    assert bool(found) == said and len(result.problems) == (duplicates == [0.05])   # farther than the paraphrase
 
     async def keep(old, new):
         return new
